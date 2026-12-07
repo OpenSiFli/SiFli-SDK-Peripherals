@@ -8,6 +8,7 @@ typedef enum
 {
     CAMERA_PIXEL_RGB565_BE,
     CAMERA_PIXEL_JPEG,
+    CAMERA_PIXEL_RGB565_LE,
 } camera_pixel_format_t;
 
 typedef struct

@@ -9,6 +9,7 @@
 #include <stdlib.h>
 #include <string.h>
 
+#include "camera_blit.h"
 #include "photo_decoder.h"
 #include "photo_overlay.h"
 #include "../camera/camera_profile.h"
@@ -105,12 +106,20 @@ static void camera_display_report_timing(void)
          rt_tick_from_millisecond(CAMERA_DISPLAY_TIMING_INTERVAL_MS)))
         return;
 
-    rt_kprintf("camera: stage n=%u dclean=%u blend=%u wait=%u push=%u ms\n",
+    uint32_t clean_x10 = (uint32_t)((uint64_t)display_timing.dst_clean_ms * 10U /
+                                   display_timing.samples);
+    uint32_t blend_x10 = (uint32_t)((uint64_t)display_timing.blend_ms * 10U /
+                                   display_timing.samples);
+    uint32_t wait_x10 = (uint32_t)((uint64_t)display_timing.wait_ms * 10U /
+                                  display_timing.samples);
+    uint32_t push_x10 = (uint32_t)((uint64_t)display_timing.push_ms * 10U /
+                                  display_timing.samples);
+    rt_kprintf("camera: stage n=%u dclean=%u.%u blend=%u.%u wait=%u.%u push=%u.%u ms\n",
                (unsigned)display_timing.samples,
-               (unsigned)(display_timing.dst_clean_ms / display_timing.samples),
-               (unsigned)(display_timing.blend_ms / display_timing.samples),
-               (unsigned)(display_timing.wait_ms / display_timing.samples),
-               (unsigned)(display_timing.push_ms / display_timing.samples));
+               (unsigned)(clean_x10 / 10U), (unsigned)(clean_x10 % 10U),
+               (unsigned)(blend_x10 / 10U), (unsigned)(blend_x10 % 10U),
+               (unsigned)(wait_x10 / 10U), (unsigned)(wait_x10 % 10U),
+               (unsigned)(push_x10 / 10U), (unsigned)(push_x10 % 10U));
     display_timing = (camera_display_timing_t){.window_start = now};
 }
 
@@ -123,13 +132,10 @@ static rt_err_t camera_display_push_complete(rt_device_t dev, void *buffer)
 }
 
 /*
- * Copy the frame into the centre of the panel canvas at its native size.
- *
- * There is no scaling: a 640x480 frame keeps every pixel and the rest of the
- * canvas stays black. A frame larger than the panel is centre-cropped, which
- * still avoids the per-frame EPIC scaling cost.
+ * Frames that fit are centred at native size. If either dimension exceeds
+ * the panel, EPIC scales the complete source to the full panel rectangle.
  */
-static int camera_display_blit(const camera_frame_t *frame)
+static int camera_display_blit(const camera_frame_t *frame, rt_bool_t *cpu_written)
 {
     uint16_t copy_width = (frame->width < preview_width) ? frame->width
                                                          : preview_width;
@@ -144,15 +150,44 @@ static int camera_display_blit(const camera_frame_t *frame)
     if ((copy_width == 0U) || (copy_height == 0U))
         return -1;
 
+    if ((frame->width > preview_width) || (frame->height > preview_height))
+    {
+        *cpu_written = RT_FALSE;
+        int result = camera_blit_rgb565_scaled(frame->data,
+            (uint32_t)frame->width * 2U,
+            preview_swap ? CAMERA_BLIT_RGB565_BE : CAMERA_BLIT_RGB565_LE,
+            frame->width, frame->height, preview_buffer,
+            (uint32_t)preview_width * 2U, preview_width, preview_height, RT_NULL);
+        if (result == RT_EOK)
+        {
+            placed_width[back_index] = preview_width;
+            placed_height[back_index] = preview_height;
+        }
+        return result;
+    }
+
     /* A size change leaves old pixels outside the new centre rectangle. */
     if ((copy_width != placed_width[back_index]) ||
         (copy_height != placed_height[back_index]))
     {
         memset(preview_buffer, 0, camera_display_preview_bytes());
+        mpu_dcache_clean(preview_buffer, camera_display_preview_bytes());
         placed_width[back_index] = copy_width;
         placed_height[back_index] = copy_height;
     }
 
+    if (frame->format == CAMERA_PIXEL_RGB565_LE)
+    {
+        const uint8_t *source = frame->data +
+            ((uint32_t)source_y * frame->width + source_x) * 2U;
+        uint8_t *destination = preview_buffer +
+            ((uint32_t)dest_y * preview_width + dest_x) * 2U;
+        *cpu_written = RT_FALSE;
+        return camera_blit_rgb565(source, frame->width * 2U,
+            preview_swap ? CAMERA_BLIT_RGB565_BE : CAMERA_BLIT_RGB565_LE,
+            destination, preview_width * 2U, copy_width, copy_height, RT_NULL);
+    }
+    *cpu_written = RT_TRUE;
     for (row = 0U; row < copy_height; row++)
     {
         const uint8_t *source = frame->data +
@@ -292,6 +327,7 @@ int camera_display_show(const camera_frame_t *frame, uint32_t *decode_ms,
 {
     rt_tick_t wait_started;
     rt_tick_t blit_started;
+    rt_bool_t cpu_written;
 
     if (frame == RT_NULL)
         return -1;
@@ -299,7 +335,8 @@ int camera_display_show(const camera_frame_t *frame, uint32_t *decode_ms,
         *decode_ms = 0U;
     if (write_ms != RT_NULL)
         *write_ms = 0U;
-    if ((frame->format != CAMERA_PIXEL_RGB565_BE) ||
+    if (((frame->format != CAMERA_PIXEL_RGB565_BE) &&
+         (frame->format != CAMERA_PIXEL_RGB565_LE)) ||
         (frame->data == RT_NULL) || (frame->width == 0U) ||
         (frame->height == 0U) ||
         (frame->size != (uint32_t)frame->width * frame->height * 2U))
@@ -321,14 +358,14 @@ int camera_display_show(const camera_frame_t *frame, uint32_t *decode_ms,
 
     preview_buffer = preview_buffers[back_index];
     blit_started = rt_tick_get();
-    if (camera_display_blit(frame) != 0)
+    if (camera_display_blit(frame, &cpu_written) != 0)
     {
         (void)rt_sem_release(&buffers_free);
         return -1;
     }
     display_stage.blend_ms = camera_display_ms(rt_tick_get() - blit_started);
 
-    if (camera_display_submit(RT_TRUE) != 0)
+    if (camera_display_submit(cpu_written) != 0)
     {
         (void)rt_sem_release(&buffers_free);
         return -1;
@@ -337,6 +374,81 @@ int camera_display_show(const camera_frame_t *frame, uint32_t *decode_ms,
     camera_display_report_timing();
     if (write_ms != RT_NULL)
         *write_ms = (uint32_t)((rt_tick_get() - wait_started) * 1000U /
+                               RT_TICK_PER_SECOND);
+    return 0;
+}
+
+int camera_display_show_yuv422(const uint8_t *data, uint16_t width,
+                               uint16_t height, uint32_t *write_ms)
+{
+    rt_tick_t started;
+    uint16_t copy_width;
+    uint16_t copy_height;
+    uint16_t source_x;
+    uint16_t source_y;
+    uint16_t dest_x;
+    uint16_t dest_y;
+    rt_bool_t scale;
+    int result;
+
+    if (write_ms != RT_NULL)
+        *write_ms = 0U;
+    if ((data == RT_NULL) || (width == 0U) || (height == 0U) ||
+        ((width & 1U) != 0U))
+        return -1;
+
+    scale = (width > preview_width) || (height > preview_height);
+    copy_width = scale ? preview_width : width;
+    copy_height = scale ? preview_height : height;
+    source_x = 0U;
+    source_y = 0U;
+    dest_x = (uint16_t)((preview_width - copy_width) / 2U);
+    dest_y = (uint16_t)((preview_height - copy_height) / 2U);
+
+    started = rt_tick_get();
+    if (rt_sem_take(&buffers_free,
+                    rt_tick_from_millisecond(CAMERA_DISPLAY_PUSH_TIMEOUT_MS)) != RT_EOK)
+        return -1;
+    preview_buffer = preview_buffers[back_index];
+    if ((copy_width != placed_width[back_index]) ||
+        (copy_height != placed_height[back_index]))
+    {
+        memset(preview_buffer, 0, camera_display_preview_bytes());
+        mpu_dcache_clean(preview_buffer, camera_display_preview_bytes());
+        placed_width[back_index] = copy_width;
+        placed_height[back_index] = copy_height;
+    }
+
+    if (scale)
+    {
+        result = camera_blit_rgb565_scaled(data, (uint32_t)width * 2U,
+            CAMERA_BLIT_UYVY, width, height, preview_buffer,
+            (uint32_t)preview_width * 2U, preview_width, preview_height, RT_NULL);
+        if (result == RT_EOK)
+        {
+            placed_width[back_index] = preview_width;
+            placed_height[back_index] = preview_height;
+        }
+    }
+    else
+        result = camera_blit_rgb565(data + ((uint32_t)source_y * width + source_x) * 2U,
+                           (uint32_t)width * 2U, CAMERA_BLIT_UYVY,
+                           preview_buffer + ((uint32_t)dest_y * preview_width + dest_x) * 2U,
+                           (uint32_t)preview_width * 2U, copy_width, copy_height,
+                           RT_NULL);
+    if (result != RT_EOK)
+    {
+        (void)rt_sem_release(&buffers_free);
+        return -1;
+    }
+    if (camera_display_submit(RT_FALSE) != 0)
+    {
+        (void)rt_sem_release(&buffers_free);
+        return -1;
+    }
+    back_index ^= 1U;
+    if (write_ms != RT_NULL)
+        *write_ms = (uint32_t)((rt_tick_get() - started) * 1000U /
                                RT_TICK_PER_SECOND);
     return 0;
 }
@@ -410,7 +522,7 @@ static int camera_display_options_cmd(int argc, char **argv)
 {
     if (argc >= 4)
         preview_swap = (atoi(argv[3]) != 0) ? RT_TRUE : RT_FALSE;
-    rt_kprintf("camera: preview swap=%d (cpu copy, no rotation/background)\n",
+    rt_kprintf("camera: preview swap=%d\n",
                (int)preview_swap);
     return 0;
 }

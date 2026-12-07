@@ -12,6 +12,7 @@
  * | sensor / backend                    | capture byte order | ISP in swap | display swap |
  * |-------------------------------------|--------------------|-------------|--------------|
  * | OV2640 8-bit DVP                    | panel native       | 0           | 0            |
+ * | ARK7128 BT.656 + hardware ISP        | little endian      | 0           | 0            |
  * | GC032A 8-bit DVP                    | big endian         | 0           | 1            |
  * | GC032A 2-bit SPI / BF30A2           | big endian         | 0           | 1            |
  * | any of the above + software ISP     | as above           | see below   | 1            |
@@ -33,7 +34,11 @@
  * A new camera has to be checked on hardware - `camera_preview 0 0 1` flips the
  * display swap at runtime - and its order then recorded here.
  */
-#if !defined(CAMERA_USING_DVP)
+#if defined(SENSOR_USING_ARK7128) && defined(CAMERA_ISP_SOFTWARE)
+#define CAMERA_PROFILE_SOURCE_BE 1
+#elif defined(SENSOR_USING_ARK7128)
+#define CAMERA_PROFILE_SOURCE_BE 0
+#elif !defined(CAMERA_USING_DVP)
 #define CAMERA_PROFILE_SOURCE_BE 1
 #elif defined(SENSOR_USING_GC032A)
 #define CAMERA_PROFILE_SOURCE_BE 1
@@ -47,7 +52,10 @@
  * swapped once on its way in, and EPIC swaps its big endian output back on the
  * way to the panel. With the sensor's own ISP there is nothing to convert.
  */
-#if defined(CAMERA_ISP_SOFTWARE)
+#if defined(SENSOR_USING_ARK7128) && defined(CAMERA_ISP_SOFTWARE)
+#define CAMERA_PROFILE_ISP_SWAP_INPUT 0
+#define CAMERA_PROFILE_DISPLAY_SWAP 1
+#elif defined(CAMERA_ISP_SOFTWARE)
 #define CAMERA_PROFILE_ISP_SWAP_INPUT (!CAMERA_PROFILE_SOURCE_BE)
 #define CAMERA_PROFILE_DISPLAY_SWAP 1
 #else
