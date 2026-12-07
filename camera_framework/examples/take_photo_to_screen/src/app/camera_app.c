@@ -15,12 +15,16 @@
 #include <string.h>
 
 #include "../camera/camera_profile.h"
+#include "camera_blit.h"
 #include "../camera/frame_pool.h"
 #include "../display/camera_display.h"
 #include "../image_processing/camera_image_processor.h"
 #include "../storage/photo_storage.h"
 #include "camera_app_config.h"
 #include "camera_handle.h"
+#if defined(CAMERA_USING_BT656)
+#include "data_bus_adapter.h"
+#endif
 #include "camera_xclk.h"
 #include "camera_isp_flags.h"
 #include "camera_metrics.h"
@@ -49,9 +53,12 @@
  * panel: they do on the DPI HDK, they do not on the SPI HDK.
  */
 
-/* One preview frame slot. VGA RGB565 is the largest geometry this example
- * previews; a sensor configuration that does not fit is refused with a log. */
+/* One preview frame slot, sized for VGA or the selected AHD input. */
+#if defined(CAMERA_ARK7128_VIDEO_AHD_720P_25) || defined(CAMERA_ARK7128_VIDEO_AHD_720P_30)
+#define CAMERA_APP_FRAME_MAX_BYTES (1280U * 720U * 2U)
+#else
 #define CAMERA_APP_FRAME_MAX_BYTES (640U * 480U * 2U)
+#endif
 
 /* JPEG quality requested when the selected sensor only streams JPEG, and for
  * the full resolution still capture. */
@@ -83,23 +90,38 @@
 #define CAMERA_APP_STATS_WINDOW_MS 5000U
 
 L2_NON_RET_BSS_SECT_BEGIN(camera_app_buffers)
+#if defined(CAMERA_USING_BT656)
+L2_NON_RET_BSS_SECT(camera_app_buffers,
+                    ALIGN(64) static struct
+                    {
+                        uint8_t no_still_buffer[1];
+                    } camera_frames);
+#else
 L2_NON_RET_BSS_SECT(camera_app_buffers,
                     ALIGN(64) static struct
                     {
                         uint8_t dma[2][CAMERA_APP_FRAME_MAX_BYTES];
                         uint8_t stable[2][CAMERA_APP_FRAME_MAX_BYTES];
                     } camera_frames);
+#endif
 L2_NON_RET_BSS_SECT_END
 
+#if defined(CAMERA_USING_BT656)
+#define CAMERA_APP_STILL_ARENA (camera_frames.no_still_buffer)
+#define CAMERA_APP_STILL_CAPACITY (sizeof(camera_frames.no_still_buffer))
+#else
 #define CAMERA_APP_STILL_ARENA (camera_frames.dma[0])
+#define CAMERA_APP_STILL_CAPACITY (sizeof(camera_frames))
+#endif
 /* The still receive writes every warmup frame plus the kept one into the arena,
  * so it has to hold all of them. */
-#define CAMERA_APP_STILL_CAPACITY (sizeof(camera_frames))
 
 /* The reference implementation fits its ten UXGA frames, which measure below
  * 192 KB each, inside 1.92 MB. Keep at least that much room for ours. */
+#if !defined(CAMERA_USING_BT656)
 typedef char camera_app_still_arena_size_check[
     (CAMERA_APP_STILL_CAPACITY >= (1920U * 1024U)) ? 1 : -1];
+#endif
 
 /* Active camera framework session, resolved by camera_app_camera_open(). */
 static camera_handler_instance_t *camera_instance;
@@ -107,6 +129,7 @@ static uint32_t camera_frame_bytes;
 static uint16_t camera_frame_width;
 static uint16_t camera_frame_height;
 static camera_pixel_format_t camera_frame_format;
+static void camera_app_swap_rgb565(uint8_t *pixels, uint32_t count);
 /* Preview configuration, re-applied every time a still capture gave the sensor
  * a different geometry. */
 static camera_capture_config_t camera_preview_config;
@@ -205,6 +228,8 @@ static int camera_app_framesize_resolution(framesize_t size, uint16_t *width,
         case FRAMESIZE_HD:      *width = 1280; *height = 720;  break;
         case FRAMESIZE_SXGA:    *width = 1280; *height = 1024; break;
         case FRAMESIZE_UXGA:    *width = 1600; *height = 1200; break;
+        case FRAMESIZE_720X240: *width = 720; *height = 240; break;
+        case FRAMESIZE_720X288: *width = 720; *height = 288; break;
         case FRAMESIZE_240X320: *width = 240;  *height = 320;  break;
         default:
             return -1;
@@ -301,15 +326,27 @@ static int camera_app_pick_config(const camera_capabilities_t *caps,
         (caps->num_framesizes == 0U))
         return -1;
 
+#if defined(CAMERA_USING_BT656)
+    if (camera_app_caps_has_pixformat(caps, PIXFORMAT_YUV422))
+        format = PIXFORMAT_YUV422;
+    else if (camera_app_caps_has_pixformat(caps, PIXFORMAT_JPEG))
+        format = PIXFORMAT_JPEG;
+    else
+    {
+        rt_kprintf("camera: sensor has no supported preview pixel format\n");
+        return -1;
+    }
+#else
     if (camera_app_caps_has_pixformat(caps, PIXFORMAT_RGB565))
         format = PIXFORMAT_RGB565;
     else if (camera_app_caps_has_pixformat(caps, PIXFORMAT_JPEG))
         format = PIXFORMAT_JPEG;
     else
     {
-        rt_kprintf("camera: sensor has neither RGB565 nor JPEG output\n");
+        rt_kprintf("camera: sensor has no supported preview pixel format\n");
         return -1;
     }
+#endif
 
     *config = (camera_capture_config_t){
         .pixformat = format,
@@ -329,7 +366,7 @@ static int camera_app_pick_config(const camera_capabilities_t *caps,
             continue;
         /* A JPEG length is variable; keep its pixel count inside the slot. */
         bytes = (uint32_t)width * (uint32_t)height *
-                ((format == PIXFORMAT_RGB565) ? 2U : 1U);
+                ((format == PIXFORMAT_JPEG) ? 1U : 2U);
         if ((bytes > CAMERA_APP_FRAME_MAX_BYTES) || (bytes <= best_bytes))
             continue;
         best_bytes = bytes;
@@ -347,11 +384,19 @@ static int camera_app_pick_config(const camera_capabilities_t *caps,
 
     camera_frame_width = chosen_width;
     camera_frame_height = chosen_height;
-    camera_frame_format = (format == PIXFORMAT_RGB565) ? CAMERA_PIXEL_RGB565_BE
-                                                       : CAMERA_PIXEL_JPEG;
+    if (format == PIXFORMAT_JPEG)
+        camera_frame_format = CAMERA_PIXEL_JPEG;
+    else if (format == PIXFORMAT_YUV422)
+#if defined(CAMERA_ISP_SOFTWARE)
+        camera_frame_format = CAMERA_PIXEL_RGB565_BE;
+#else
+        camera_frame_format = CAMERA_PIXEL_RGB565_LE;
+#endif
+    else
+        camera_frame_format = CAMERA_PIXEL_RGB565_BE;
     /* A JPEG frame is copied as one opaque slot, its length is not known here. */
-    camera_frame_bytes = (format == PIXFORMAT_RGB565) ? best_bytes
-                                                      : CAMERA_APP_FRAME_MAX_BYTES;
+    camera_frame_bytes = (format == PIXFORMAT_JPEG) ? CAMERA_APP_FRAME_MAX_BYTES
+                                                      : best_bytes;
     /* The preview configuration is kept so a still capture can hand the sensor
      * back exactly the geometry the preview was picked with. */
     camera_preview_config = *config;
@@ -421,8 +466,13 @@ static int camera_app_stream_start(void)
     camera_stream_config_t config;
     camera_handle_status_t status;
 
+#if defined(CAMERA_USING_BT656)
+    config.buffers[0] = RT_NULL;
+    config.buffers[1] = RT_NULL;
+#else
     config.buffers[0] = camera_frames.dma[0];
     config.buffers[1] = camera_frames.dma[1];
+#endif
     config.buffer_size = camera_frame_bytes;
 
     status = camera_start_stream(camera_instance, &config);
@@ -474,7 +524,10 @@ static int camera_app_stream_wait(camera_stream_frame_t *frame)
 
     if (status != CAMERA_OK)
         return -(int)status;
-    if ((frame->buffer == RT_NULL) || (frame->frame_size == 0U))
+    if ((frame->buffer == RT_NULL) || (frame->frame_size == 0U) ||
+        (frame->frame_size > camera_frame_bytes) ||
+        ((camera_frame_format != CAMERA_PIXEL_JPEG) &&
+         (frame->frame_size != camera_frame_bytes)))
         return -RT_ERROR;
     return 0;
 }
@@ -532,11 +585,19 @@ static void camera_capture_thread(void *parameter)
         }
 
         result = camera_app_stream_wait(&dma_frame);
+#if defined(SENSOR_USING_ARK7128)
+        if (result == 0 && !camera_stream_frame_is_valid(camera_instance, &dma_frame))
+        {
+            (void)camera_release_stream_frame(camera_instance, &dma_frame);
+            continue;
+        }
+#endif
         if ((result == 0) && (settle_frames > 0U))
         {
             /* Received and dropped on purpose: the frame is not handed to the
              * pool, so the LCD keeps the last still preview image. */
             settle_frames--;
+            (void)camera_release_stream_frame(camera_instance, &dma_frame);
             continue;
         }
         if (result == 0)
@@ -568,6 +629,26 @@ static void camera_capture_thread(void *parameter)
 
         if (result == 0)
         {
+#if defined(CAMERA_USING_BT656)
+            uint32_t write_ms = 0U;
+            int display_result = camera_display_show_yuv422(
+                dma_frame.buffer, camera_frame_width, camera_frame_height,
+                &write_ms);
+            rt_mutex_take(&camera_pool_lock, RT_WAITING_FOREVER);
+            if (display_result == 0)
+            {
+                displayed_frames++;
+                camera_window.displayed++;
+                display_write_ms += write_ms;
+            }
+            else
+            {
+                failed_frames++;
+                camera_window.failed++;
+            }
+            rt_mutex_release(&camera_pool_lock);
+            (void)camera_release_stream_frame(camera_instance, &dma_frame);
+#else
             uint8_t *destination;
             uint8_t slot;
             int store_result;
@@ -580,13 +661,13 @@ static void camera_capture_thread(void *parameter)
             {
                 rt_tick_t copy_start = rt_tick_get();
                 rt_tick_t elapsed;
-
                 memcpy(destination, dma_frame.buffer, dma_frame.frame_size);
                 elapsed = rt_tick_get() - copy_start;
                 rt_mutex_take(&camera_pool_lock, RT_WAITING_FOREVER);
-                store_result = frame_pool_complete_capture(
-                    &camera_pool, slot, dma_frame.frame_size,
-                    dma_frame.sequence);
+                if (store_result == 0)
+                    store_result = frame_pool_complete_capture(
+                        &camera_pool, slot, dma_frame.frame_size,
+                        dma_frame.sequence);
                 if (store_result == 0)
                 {
                     copy_ticks += elapsed;
@@ -608,6 +689,7 @@ static void camera_capture_thread(void *parameter)
                 camera_window.dropped++;
                 rt_mutex_release(&camera_pool_lock);
             }
+#endif
         }
 
         if (result != 0)
@@ -903,15 +985,16 @@ static int camera_app_save_photo(const camera_frame_t *frame)
         jpeg = frame->data;
         jpeg_size = frame->size;
     }
-    else if (frame->format == CAMERA_PIXEL_RGB565_BE)
+    else if (frame->format == CAMERA_PIXEL_RGB565_BE ||
+             frame->format == CAMERA_PIXEL_RGB565_LE)
     {
-#if !CAMERA_PROFILE_SOURCE_BE
-        /* The encoder wants big endian pixels while this sensor writes the
-         * other order. The frame was rendered already and is released right
-         * after this call, so converting it in place is safe. */
+        if (frame->format == CAMERA_PIXEL_RGB565_LE)
+        {
+            /* The encoder accepts big-endian RGB565. The display has consumed
+             * this stable frame, so its bytes can be swapped in place. */
         camera_app_swap_rgb565(frame->data,
                                (uint32_t)frame->width * frame->height);
-#endif
+        }
         if (camera_image_encode_rgb565_be(frame->data, frame->width,
                                           frame->height,
                                           (uint32_t)frame->width * 2U,
@@ -1139,9 +1222,11 @@ static int camera_app_save_still_photo(void)
     if (status != CAMERA_OK)
         rt_kprintf("camera: preview restore failed status=%d\n", (int)status);
     rt_mutex_take(&camera_pool_lock, RT_WAITING_FOREVER);
+#if !defined(CAMERA_USING_BT656)
     frame_pool_init(&camera_pool, camera_frames.stable[0], camera_frames.stable[1],
                     camera_frame_bytes, camera_frame_width, camera_frame_height,
                     camera_frame_format);
+#endif
     rt_mutex_release(&camera_pool_lock);
     camera_still_pending = RT_FALSE;
     (void)rt_sem_release(&camera_still_released);
@@ -1502,7 +1587,8 @@ static void camera_app_log_config(void)
 {
     rt_kprintf("camera: cfg %ux%u %s isp=%s jpeg=%s stages=0x%08x preview=%s\n",
                camera_frame_width, camera_frame_height,
-               (camera_frame_format == CAMERA_PIXEL_JPEG) ? "jpeg" : "rgb565",
+               (camera_frame_format == CAMERA_PIXEL_JPEG) ? "jpeg" :
+               (camera_frame_format == CAMERA_PIXEL_RGB565_LE) ? "rgb565-le" : "rgb565",
                camera_isp_mode_name(), camera_app_jpeg_core_name(),
                (unsigned)camera_isp_flags(),
                CAMERA_APP_USE_PREVIEW ? "on" : "off");
@@ -1519,10 +1605,12 @@ int camera_app_start(void)
         return -1;
     }
 
+#if !defined(CAMERA_USING_BT656)
     frame_pool_init(&camera_pool, camera_frames.stable[0],
                     camera_frames.stable[1], camera_frame_bytes,
                     camera_frame_width, camera_frame_height,
                     camera_frame_format);
+#endif
     rt_mutex_init(&camera_pool_lock, "cam_pool", RT_IPC_FLAG_PRIO);
     rt_event_init(&camera_events, "cam_evt", RT_IPC_FLAG_PRIO);
     rt_sem_init(&camera_still_parked, "cam_still", 0, RT_IPC_FLAG_PRIO);
@@ -1627,7 +1715,14 @@ static int camera_app_stats_cmd(int argc, char **argv)
     camera_app_hcpu_window_reset();
     camera_app_acpu_window_reset();
 
+#if defined(CAMERA_USING_BT656)
+    bus_adapter_t *adapter = bus_adapter_find(CAMERA_DATA_BUS_ADAPTER_NAME);
+    bus_adapter_dump_state(adapter);
+#endif
     rt_thread_mdelay(window_ms);
+#if defined(CAMERA_USING_BT656)
+    bus_adapter_dump_state(adapter);
+#endif
 
     rt_mutex_take(&camera_pool_lock, RT_WAITING_FOREVER);
     win = camera_window;
