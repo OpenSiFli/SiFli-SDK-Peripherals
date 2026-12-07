@@ -206,11 +206,12 @@ int bus_adapter_set_mode(bus_adapter_t *self, bus_capture_mode_t mode)
 int bus_adapter_start_stream(bus_adapter_t *self, const bus_stream_config_t *config)
 {
     if (bus_adapter_check(self) != BUS_OK || config == NULL ||
-        config->buffers[0] == NULL ||
+        (self->type != BUS_TYPE_BT656 && config->buffers[0] == NULL) ||
         config->buffer_size == 0 || config->frame_callback == NULL ||
         (config->mode != BUS_STREAM_MODE_FRAME &&
          config->mode != BUS_STREAM_MODE_HALF_FRAME) ||
-        (config->mode == BUS_STREAM_MODE_FRAME && config->buffers[1] == NULL) ||
+        (config->mode == BUS_STREAM_MODE_FRAME && config->buffers[1] == NULL &&
+         self->type != BUS_TYPE_BT656) ||
         (config->mode == BUS_STREAM_MODE_HALF_FRAME && config->buffers[1] != NULL))
         return BUS_ERR_INVALID;
     if (!self->ops->start_stream)
@@ -225,6 +226,13 @@ int bus_adapter_stream_frame_valid(bus_adapter_t *self, const bus_stream_frame_t
         !self->ops->stream_frame_valid)
         return 0;
     return self->ops->stream_frame_valid(self, frame) > 0;
+}
+
+int bus_adapter_release_stream_frame(bus_adapter_t *self, const bus_stream_frame_t *frame)
+{
+    if (self == NULL || self->ops == NULL || self->ops->release_stream_frame == NULL)
+        return BUS_ERR_NOT_SUPPORTED;
+    return self->ops->release_stream_frame(self, frame);
 }
 
 /** @brief Call optional adapter dump_state hook. */

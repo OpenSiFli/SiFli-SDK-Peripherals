@@ -79,6 +79,8 @@ int camera_sensor_runtime_start_stream(camera_sensor_runtime_t *runtime,
 int camera_sensor_runtime_stop_stream(camera_sensor_runtime_t *runtime);
 rt_bool_t camera_sensor_runtime_stream_frame_is_valid(
     camera_sensor_runtime_t *runtime, const camera_stream_frame_t *frame);
+int camera_sensor_runtime_release_stream_frame(camera_sensor_runtime_t *runtime,
+                                               const camera_stream_frame_t *frame);
 int camera_sensor_get_resolution(framesize_t framesize,
                                  uint16_t *width,
                                  uint16_t *height);

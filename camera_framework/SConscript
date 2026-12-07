@@ -28,7 +28,24 @@ src = (Glob('./core/*.c') +
        Glob('./core/handle/*.c'))
 include = ['./core', './core/bus/control', './core/driver', './core/bus/data', './core/handle']
 
-if GetDepend('CAMERA_USING_DVP'):
+if GetDepend('CAMERA_USING_BT656'):
+    sdk_root = os.environ.get('SIFLI_SDK')
+    if not sdk_root:
+        raise Exception("SIFLI_SDK must be set to use the SDK BT.656 driver")
+    bt656_sdk_dir = os.path.join(sdk_root, 'customer', 'peripherals', 'camera', 'bt656')
+    if not os.path.isfile(os.path.join(bt656_sdk_dir, 'bt656.h')):
+        raise Exception("SDK BT.656 API not found under " + bt656_sdk_dir)
+    if not GetDepend('BSP_USING_BT656') or not GetDepend('BSP_USING_ARK7128'):
+        raise Exception("Framework ARK7128 requires SDK BSP_USING_BT656 and BSP_USING_ARK7128")
+    if GetDepend('BSP_USING_DCMI'):
+        raise Exception("SDK BT.656 and SDK DCMI cannot both own the DCMI interrupt")
+    src += ['./core/bus/data/bt656/bt656_adapter.c']
+    include += ['./core/bus/data/bt656', bt656_sdk_dir]
+    # SDK video formats are anonymous choice members and cannot be selected
+    # through Kconfig select. Apply the framework selection to SDK sources too.
+    format_header = os.path.join(cwd, 'core/bus/data/bt656/bt656_sdk_config.h')
+    GetCurrentEnv().AppendUnique(CCFLAGS=['-include', format_header])
+elif GetDepend('CAMERA_USING_DVP'):
     src += ['./core/bus/data/dcmi.c']
 elif GetDepend('CAMERA_USING_SERIAL'):
     # 2-bit serial capture only exists as the DCMI SPI packet mode; the GPIO
@@ -38,7 +55,9 @@ elif GetDepend('CAMERA_USING_ARDUCAM_FIFO'):
     src += ['./core/bus/data/arducam_fifo.c',
             './core/bus/data/arducam_fifo_controller.c']
 
-if GetDepend('SENSOR_USING_OV2640'):
+if GetDepend('SENSOR_USING_ARK7128'):
+    src += ['./core/driver/ark7128/ark7128_camera.c']
+elif GetDepend('SENSOR_USING_OV2640'):
     src += Glob('./core/driver/ov2640/*.c')
     include += ['./core/driver/ov2640']
 elif GetDepend('SENSOR_USING_GC032A'):
@@ -50,18 +69,20 @@ elif GetDepend('SENSOR_USING_BF30A2'):
 
 model_options = [
     name for name in (
-        'SENSOR_USING_OV2640', 'SENSOR_USING_GC032A', 'SENSOR_USING_BF30A2')
+        'SENSOR_USING_OV2640', 'SENSOR_USING_GC032A', 'SENSOR_USING_BF30A2',
+        'SENSOR_USING_ARK7128')
     if GetDepend(name)
 ]
 if len(model_options) != 1:
     raise Exception(
         "Select exactly one camera sensor (SENSOR_USING_OV2640 / "
-        "SENSOR_USING_GC032A / SENSOR_USING_BF30A2); selected: " +
+        "SENSOR_USING_GC032A / SENSOR_USING_BF30A2 / SENSOR_USING_ARK7128); selected: " +
         (", ".join(model_options) if model_options else "none")
     )
 
 interface_options = [
     name for name in (
+        'CAMERA_ARK7128_INTERFACE_BT656',
         'CAMERA_OV2640_INTERFACE_DVP',
         'CAMERA_OV2640_INTERFACE_SPI1', 'CAMERA_OV2640_INTERFACE_SPI2',
         'CAMERA_GC032A_INTERFACE_DVP', 'CAMERA_GC032A_INTERFACE_SERIAL2BIT',

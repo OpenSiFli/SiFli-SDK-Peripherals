@@ -45,6 +45,8 @@ struct camera_device_ops
   int (*start_stream)(const camera_stream_start_args_t *args);
   int (*stop_stream)(void);
   rt_bool_t (*is_stream_frame_valid)(const camera_stream_frame_t *frame);
+  int (*release_stream_frame)(const camera_stream_frame_t *frame);
+  rt_bool_t stream_buffers_external;
   int (*set_rotation)(uint16_t degrees);      /* optional 0/180 sensor rotation */
   rt_size_t (*capture_frames_timeout)(void *buffer, rt_size_t buffer_size,
                                       uint32_t frame_count, uint32_t timeout_ms);

@@ -78,6 +78,8 @@ typedef enum
   FRAMESIZE_SXGA,
   FRAMESIZE_UXGA,
   FRAMESIZE_240X320,
+  FRAMESIZE_720X240, /* BT.656 NTSC single field */
+  FRAMESIZE_720X288, /* BT.656 PAL single field */
   FRAMESIZE_INVALID
 } framesize_t;
 
@@ -178,6 +180,11 @@ camera_handle_status_t camera_get_capabilities(camera_handler_instance_t *instan
 camera_handle_status_t camera_handler_instance_init(
                          camera_handler_instance_t **instance);
 
+/** Open with the requested delivered pixel format and the driver's default geometry.
+ * ARK7128 exposes its native UYVY data through PIXFORMAT_YUV422.
+ */
+camera_handle_status_t camera_handler_instance_init_format(
+    camera_handler_instance_t **instance, pixformat_t format);
 
 /** @brief Blocking single-shot capture. */
 camera_handle_status_t camera_capture_single(camera_handler_instance_t *instance,
@@ -264,6 +271,10 @@ camera_handle_status_t camera_get_stream_frame(camera_handler_instance_t *instan
  */
 rt_bool_t camera_stream_frame_is_valid(camera_handler_instance_t *instance,
                                        const camera_stream_frame_t *frame);
+
+/** @brief Release a native stream frame after the application has finished using it. */
+camera_handle_status_t camera_release_stream_frame(camera_handler_instance_t *instance,
+                                                   const camera_stream_frame_t *frame);
 
 /** @brief Stop stream and clear queue state after the driver confirms success. */
 camera_handle_status_t camera_stop_stream(camera_handler_instance_t *instance);
