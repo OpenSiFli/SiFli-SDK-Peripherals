@@ -26,6 +26,7 @@ app_src = Glob('app/*.c', exclude=[
 ])
 
 camera_src = [
+    'camera/camera_blit.c',
     'camera/frame_pool.c',
     'camera/jpeg_info.c',
 ]
@@ -52,6 +53,6 @@ isp_include_dir = os.path.join(CAMERA_ISP_ROOT, 'include')
 jpeg_include_dir = os.path.join(CAMERA_JPEG_ROOT, 'include')
 group = DefineGroup('Camera Application', src, depend = [''],
                     CPPPATH=[acpu_ctrl_dir, acpu_client_dir, isp_include_dir,
-                             jpeg_include_dir])
+                             jpeg_include_dir, os.path.join(cwd, 'camera')])
 
 Return('group')

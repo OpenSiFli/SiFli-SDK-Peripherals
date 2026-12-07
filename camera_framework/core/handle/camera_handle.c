@@ -227,7 +227,19 @@ static camera_handle_status_t camera_require_open(camera_handler_instance_t *ins
 static void camera_stream_reset_queue(camera_handler_instance_t *instance)
 {
     camera_jpeg_stream_runtime_t *jpeg = &instance->stream.jpeg;
+    camera_stream_frame_t released[CAMERA_STREAM_READY_DEPTH];
+    rt_uint8_t released_count = 0U;
     rt_base_t level = rt_hw_interrupt_disable();
+    if (instance->device_ops != RT_NULL &&
+        instance->device_ops->release_stream_frame != RT_NULL)
+    {
+        rt_uint8_t index = instance->stream.tail;
+        for (rt_uint8_t count = 0U; count < instance->stream.count; count++)
+        {
+            released[released_count++] = instance->stream.ready_frames[index];
+            index = (index + 1U) % CAMERA_STREAM_READY_DEPTH;
+        }
+    }
     instance->stream.head = 0;
     instance->stream.tail = 0;
     instance->stream.count = 0;
@@ -252,6 +264,8 @@ static void camera_stream_reset_queue(camera_handler_instance_t *instance)
     jpeg->seg_tail = 0;
     jpeg->seg_count = 0;
     rt_hw_interrupt_enable(level);
+    for (rt_uint8_t index = 0U; index < released_count; index++)
+        (void)instance->device_ops->release_stream_frame(&released[index]);
 }
 
 static void camera_async_capture_reset(camera_handler_instance_t *instance)
@@ -334,10 +348,14 @@ static void camera_stream_enqueue_ready_frame(camera_handler_instance_t *instanc
 {
     rt_base_t level = rt_hw_interrupt_disable();
     rt_bool_t dropped = RT_FALSE;
+    rt_bool_t release_incoming = RT_FALSE;
+    camera_stream_frame_t released_frame = {0};
 
     if (!instance->stream.enabled)
     {
         rt_hw_interrupt_enable(level);
+        if (instance->device_ops->release_stream_frame != RT_NULL)
+            (void)instance->device_ops->release_stream_frame(frame);
         return;
     }
 
@@ -351,15 +369,26 @@ static void camera_stream_enqueue_ready_frame(camera_handler_instance_t *instanc
          * consumer always pops the latest frame. Keep a pending error intact. */
         if (instance->stream.ready_frames[instance->stream.tail].error == RT_EOK)
         {
+            released_frame = instance->stream.ready_frames[instance->stream.tail];
             instance->stream.ready_frames[instance->stream.tail] = *frame;
+        }
+        else
+        {
+            release_incoming = RT_TRUE;
         }
         instance->stream.dropped_count++;
         rt_hw_interrupt_enable(level);
+        if (released_frame.buffer != RT_NULL &&
+            instance->device_ops->release_stream_frame != RT_NULL)
+            (void)instance->device_ops->release_stream_frame(&released_frame);
+        if (release_incoming && instance->device_ops->release_stream_frame != RT_NULL)
+            (void)instance->device_ops->release_stream_frame(frame);
         return;
     }
 
     if (instance->stream.count == CAMERA_STREAM_READY_DEPTH)
     {
+        released_frame = instance->stream.ready_frames[instance->stream.tail];
         instance->stream.tail = (instance->stream.tail + 1) % CAMERA_STREAM_READY_DEPTH;
         instance->stream.count--;
         instance->stream.dropped_count++;
@@ -376,6 +405,10 @@ static void camera_stream_enqueue_ready_frame(camera_handler_instance_t *instanc
         rt_sem_release(&instance->stream.frame_sem);
     }
     rt_hw_interrupt_enable(level);
+
+    if (released_frame.buffer != RT_NULL &&
+        instance->device_ops->release_stream_frame != RT_NULL)
+        (void)instance->device_ops->release_stream_frame(&released_frame);
 
     if (dropped && instance->stream.mode == CAMERA_STREAM_MODE_FRAME &&
         ((dropped_total == 1) || ((dropped_total & 0x1FU) == 0U)))
@@ -573,7 +606,8 @@ static void camera_stream_frame_ready_callback(void *context,
 }
 
 /** @brief Initialize handle instance and open sensor driver. */
-camera_handle_status_t camera_handler_instance_init(camera_handler_instance_t **instance)
+static camera_handle_status_t camera_open_instance(camera_handler_instance_t **instance,
+                                                  const pixformat_t *format)
 {
     camera_handle_status_t status;
     rt_err_t result;
@@ -606,7 +640,8 @@ camera_handle_status_t camera_handler_instance_init(camera_handler_instance_t **
 
     if (handle->is_open)
     {
-        status = CAMERA_OK;
+        status = format == RT_NULL || handle->active_config.pixformat == *format ?
+                 CAMERA_OK : CAMERA_ERRORRESOURCE;
         goto out;
     }
 
@@ -637,6 +672,21 @@ camera_handle_status_t camera_handler_instance_init(camera_handler_instance_t **
 
     handle->is_open = RT_TRUE;
     handle->active_config = *ops->default_config;
+    if (format != RT_NULL && *format != handle->active_config.pixformat)
+    {
+        result = ops->set_pixformat ? ops->set_pixformat(*format) : -RT_EINVAL;
+        if (result != RT_EOK)
+        {
+            status = camera_status_from_rt_err(result);
+            if (ops->close && ops->close() == RT_EOK)
+            {
+                rt_free(handle);
+                *instance = RT_NULL;
+            }
+            goto out;
+        }
+        handle->active_config.pixformat = *format;
+    }
     handle->stream.sem_initialized = RT_FALSE;
     handle->stream.jpeg.parse_sem_initialized = RT_FALSE;
     handle->stream.jpeg.exit_sem_initialized = RT_FALSE;
@@ -650,6 +700,19 @@ camera_handle_status_t camera_handler_instance_init(camera_handler_instance_t **
 out:
     camera_api_unlock();
     return status;
+}
+
+camera_handle_status_t camera_handler_instance_init(camera_handler_instance_t **instance)
+{
+    return camera_open_instance(instance, RT_NULL);
+}
+
+camera_handle_status_t camera_handler_instance_init_format(camera_handler_instance_t **instance,
+                                                          pixformat_t format)
+{
+    if ((unsigned)format >= PIXFORMAT_INVALID)
+        return CAMERA_ERRORPARAMETER;
+    return camera_open_instance(instance, &format);
 }
 
 /** @brief Close driver and release handle-owned resources. */
@@ -1134,14 +1197,16 @@ camera_handle_status_t camera_start_stream_mode(camera_handler_instance_t *insta
         goto out;
     }
 
-    if (config->buffers[0] == RT_NULL || config->buffer_size == 0 ||
+    if ((!instance->device_ops->stream_buffers_external &&
+         config->buffers[0] == RT_NULL) || config->buffer_size == 0 ||
         (mode != CAMERA_STREAM_MODE_FRAME && mode != CAMERA_STREAM_MODE_HALF_FRAME))
     {
         status = CAMERA_ERRORPARAMETER;
         goto out;
     }
 
-    if ((mode == CAMERA_STREAM_MODE_FRAME && config->buffers[1] == RT_NULL) ||
+    if ((mode == CAMERA_STREAM_MODE_FRAME && config->buffers[1] == RT_NULL &&
+         !instance->device_ops->stream_buffers_external) ||
         (mode == CAMERA_STREAM_MODE_HALF_FRAME &&
          (config->buffers[1] != RT_NULL ||
           instance->active_config.pixformat == PIXFORMAT_JPEG)))
@@ -1325,6 +1390,22 @@ rt_bool_t camera_stream_frame_is_valid(camera_handler_instance_t *instance,
     }
     camera_api_unlock();
     return valid;
+}
+
+camera_handle_status_t camera_release_stream_frame(camera_handler_instance_t *instance,
+                                                   const camera_stream_frame_t *frame)
+{
+    camera_handle_status_t status = camera_api_lock();
+    if (status != CAMERA_OK)
+        return status;
+    if (camera_require_open(instance) != CAMERA_OK || frame == RT_NULL ||
+        instance->device_ops->release_stream_frame == RT_NULL)
+        status = CAMERA_ERRORPARAMETER;
+    else
+        status = camera_status_from_rt_err(
+            instance->device_ops->release_stream_frame(frame));
+    camera_api_unlock();
+    return status;
 }
 
 /** @brief Stop stream and clear queue state. */

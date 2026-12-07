@@ -44,6 +44,49 @@ if PKG_USING_CAMERA_FRAMEWORK
                 help
                   Fixed RGB565 240x320 sensor streaming over SPI1 or SPI2.
 
+            menuconfig SENSOR_USING_ARK7128
+                bool "ARK7128 video decoder"
+                depends on SOC_SF32LB57X
+                help
+                  SDK BT.656 video input with ARK7128 decoder. No XCLK.
+
+            if SENSOR_USING_ARK7128
+
+                choice CAMERA_ARK7128_VIDEO_FORMAT
+                    prompt "ARK7128 video input format"
+                    depends on SENSOR_USING_ARK7128
+                    default CAMERA_ARK7128_VIDEO_CVBS_NTSC
+                    help
+                      Select the decoder input standard. The framework maps this
+                      selection to the SDK ARK7128_VIDEO_* compile-time configuration.
+                      This takes precedence over the SDK video format menu.
+
+                    config CAMERA_ARK7128_VIDEO_CVBS_NTSC
+                        bool "CVBS NTSC (720x240)"
+
+                    config CAMERA_ARK7128_VIDEO_CVBS_PAL
+                        bool "CVBS PAL (720x288)"
+
+                    config CAMERA_ARK7128_VIDEO_AHD_720P_25
+                        bool "AHD 720P 25fps (1280x720)"
+
+                    config CAMERA_ARK7128_VIDEO_AHD_720P_30
+                        bool "AHD 720P 30fps (1280x720)"
+
+                endchoice
+
+            endif
+
+        endchoice
+
+        choice CAMERA_ARK7128_INTERFACE
+            prompt "ARK7128 interface"
+            depends on SENSOR_USING_ARK7128
+            default CAMERA_ARK7128_INTERFACE_BT656
+
+            config CAMERA_ARK7128_INTERFACE_BT656
+                bool "8-bit BT.656 embedded sync"
+                select CAMERA_USING_BT656
         endchoice
 
         choice CAMERA_OV2640_INTERFACE
@@ -105,6 +148,10 @@ if PKG_USING_CAMERA_FRAMEWORK
     # ---- backend selectors (selected by the per-model interface) -------
     # The interface choice members `select` these; no model/interface OR
     # conditions are needed here.
+    config CAMERA_USING_BT656
+        bool
+        select BSP_USING_BT656
+
     config CAMERA_USING_DVP
         bool
 
@@ -168,6 +215,7 @@ if PKG_USING_CAMERA_FRAMEWORK
     # ---- runtime adapter name -----------------------------------------
     config CAMERA_DATA_BUS_ADAPTER_NAME
         string
+        default "bt656" if CAMERA_USING_BT656
         default "dcmi" if CAMERA_SERIAL_SPI_2BIT
         default "dvp" if CAMERA_USING_DVP
         default "arducam_fifo" if CAMERA_USING_ARDUCAM_FIFO
@@ -183,6 +231,7 @@ if PKG_USING_CAMERA_FRAMEWORK
 
         config CAMERA_XCLK_ENABLE
             bool "Camera XCLK (MCLK) output"
+            depends on CAMERA_XCLK_REQUIRED
             select BSP_USING_PWM
             select BSP_USING_PWMT1 if CAMERA_XCLK_PWM_DEVICE_NAME = "pwmt1"
             select BSP_USING_PWMT2 if CAMERA_XCLK_PWM_DEVICE_NAME = "pwmt2"
@@ -190,11 +239,12 @@ if PKG_USING_CAMERA_FRAMEWORK
               Drive the sensor MCLK/XCLK from a board PWM timer. The pad mux and
               the timer wiring are board hardware: the board only supplies the
               PWM device name and channel as configdefaults in its
-              Kconfig.board.
+              Kconfig.board. Available when the selected image source needs
+              a sensor master clock. ARK7128 supplies its own capture timing.
 
         config CAMERA_XCLK_PWM_DEVICE_NAME
             string "XCLK PWM device name"
-            default "" if !CAMERA_XCLK_ENABLE
+            depends on CAMERA_XCLK_ENABLE
             help
               RT-Thread PWM device that generates the sensor MCLK, e.g.
               "pwmt2". Only "pwmt1" and "pwmt2" have their timer driver
@@ -203,7 +253,7 @@ if PKG_USING_CAMERA_FRAMEWORK
 
         config CAMERA_XCLK_PWM_CHANNEL
             int "XCLK PWM channel"
-            default 0 if !CAMERA_XCLK_ENABLE
+            depends on CAMERA_XCLK_ENABLE
 
     endmenu # Camera hardware
 
@@ -222,6 +272,7 @@ if PKG_USING_CAMERA_FRAMEWORK
     # of silently building a framework with no backend.
     config CAMERA_CONFIG_VALID
         bool
+        default y if CAMERA_USING_BT656
         default y if CAMERA_USING_DVP
         default y if CAMERA_USING_SERIAL
         default y if CAMERA_USING_SPI_MODULE

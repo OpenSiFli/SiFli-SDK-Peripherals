@@ -10,6 +10,7 @@ Run with PYTHONPATH pointing at the SDK's ``tools/kconfig``.
 """
 
 import atexit
+import os
 import pathlib
 import shutil
 import sys
@@ -19,6 +20,9 @@ import kconfiglib
 
 ROOT = pathlib.Path(__file__).resolve().parents[1]
 COMPONENT = ROOT / "Kconfig"
+SDK_ROOT = pathlib.Path(os.environ.get(
+    "SIFLI_SDK", pathlib.Path(kconfiglib.__file__).resolve().parents[2]))
+SDK_CAMERA_KCONFIG = SDK_ROOT / "customer" / "peripherals" / "camera" / "Kconfig"
 # Keep the scratch tree inside the repository: some sandboxes only allow the
 # workspace to be written to. It is removed when the test exits.
 WORK = ROOT.parent / ".kconfig_test_tmp"
@@ -30,10 +34,39 @@ MODEL_SYMBOLS = {
     "ov2640": "SENSOR_USING_OV2640",
     "gc032a": "SENSOR_USING_GC032A",
     "bf30a2": "SENSOR_USING_BF30A2",
+    "ark7128": "SENSOR_USING_ARK7128",
 }
 
 
 BOARD = """\
+config SOC_SF32LB57X
+    bool
+    default y
+
+config BSP_USING_DCMI
+    bool
+    default n
+
+config BSP_USING_I2C
+    bool
+    default n
+
+config BSP_USING_I2C1
+    bool
+    default n
+
+config BSP_USING_PWM
+    bool
+    default n
+
+config BSP_USING_PWMT1
+    bool
+    default n
+
+config BSP_USING_PWMT2
+    bool
+    default n
+
 config BSP_USING_CAMERA1
     bool "Camera 1"
     default {camera}
@@ -105,6 +138,7 @@ def load(model="ov2640", interface="dvp", camera=True, with_component=True,
 
     top = WORK / "top.Kconfig"
     sources = 'source "{}"\n'.format(board.as_posix())
+    sources += 'source "{}"\n'.format(SDK_CAMERA_KCONFIG.as_posix())
     if with_component:
         sources += 'source "{}"\n'.format(COMPONENT.as_posix())
     top.write_text(sources)
@@ -151,6 +185,8 @@ def check_model(model, selected):
     expect_value(config, "CAMERA_XCLK_ENABLE", "y")
     expect_value(config, "CAMERA_XCLK_PWM_DEVICE_NAME", "pwmt2")
     expect_value(config, "CAMERA_XCLK_PWM_CHANNEL", "1")
+    expect_value(config, "BSP_USING_PWM", "y")
+    expect_value(config, "BSP_USING_PWMT2", "y")
 
 
 def check_interface(model, interface, selected, backend):
@@ -263,10 +299,79 @@ def test_component_owns_choices_without_string_mapping():
                    "CAMERA_GC032A_INTERFACE_DVP",
                    "CAMERA_BF30A2_INTERFACE_SPI1"):
         assert "default {}".format(member) in component
-    # The component must stay board-gated, not SoC-gated: BSP_USING_CAMERA1
-    # decides whether the camera exists, so no SOC_SF32LB57X dependency may
-    # hide the DVP/serial interfaces on another board that exposes DCMI.
-    assert "SOC_SF32LB57X" not in component
+    # Only the imported BT.656 implementation is restricted to SF32LB57x.
+    config = load()
+    for model in ("SENSOR_USING_OV2640", "SENSOR_USING_GC032A",
+                  "SENSOR_USING_BF30A2"):
+        assert "SOC_SF32LB57X" not in kconfiglib.expr_str(config.syms[model].direct_dep)
+
+
+def test_ark7128_bt656_formats():
+    formats = ("CVBS_NTSC", "CVBS_PAL", "AHD_720P_25", "AHD_720P_30")
+    for video_format in formats:
+        config = load(extra_config=(
+            "CONFIG_SENSOR_USING_ARK7128=y\n"
+            "CONFIG_CAMERA_ARK7128_VIDEO_{}=y\n".format(video_format)))
+        expect_no_warnings(config, "ARK7128 " + video_format)
+        decoder = config.syms["SENSOR_USING_ARK7128"].nodes[0]
+        assert decoder.is_menuconfig
+        assert config.named_choices["CAMERA_ARK7128_VIDEO_FORMAT"].nodes[0].parent is decoder
+        ov2640_interface = next(node for node in
+                               config.named_choices["CAMERA_OV2640_INTERFACE"].nodes
+                               if node.prompt is not None)
+        assert (config.named_choices["CAMERA_ARK7128_INTERFACE"].nodes[0].parent is
+                ov2640_interface.parent)
+        expect_value(config, "SENSOR_USING_ARK7128", "y")
+        expect_value(config, "CAMERA_USING_BT656", "y")
+        expect_value(config, "BSP_USING_BT656", "y")
+        expect_value(config, "BSP_USING_ARK7128", "y")
+        expect_value(config, "CAMERA_USING_DVP", "n")
+        expect_value(config, "CAMERA_DATA_BUS_ADAPTER_NAME", "bt656")
+        expect_value(config, "CAMERA_CONFIG_VALID", "y")
+        expect_value(config, "CAMERA_XCLK_ENABLE", "n")
+        expect_one(config, ["CAMERA_ARK7128_VIDEO_" + value for value in formats],
+                   "CAMERA_ARK7128_VIDEO_" + video_format)
+
+
+def test_xclk_follows_selected_source_requirement():
+    # Old clock values and board defaults must become inactive for ARK7128.
+    config = load(extra_config=(
+        "CONFIG_SENSOR_USING_ARK7128=y\n"
+        "CONFIG_CAMERA_XCLK_ENABLE=y\n"
+        'CONFIG_CAMERA_XCLK_PWM_DEVICE_NAME="pwmt2"\n'
+        "CONFIG_CAMERA_XCLK_PWM_CHANNEL=1\n"))
+    expect_no_warnings(config, "ARK7128 with saved XCLK configuration")
+    expect_value(config, "CAMERA_XCLK_REQUIRED", "n")
+    expect_value(config, "CAMERA_XCLK_ENABLE", "n")
+    expect_value(config, "CAMERA_XCLK_PWM_DEVICE_NAME", "")
+    expect_value(config, "CAMERA_XCLK_PWM_CHANNEL", "")
+    for name in ("CAMERA_XCLK_ENABLE", "CAMERA_XCLK_PWM_DEVICE_NAME",
+                 "CAMERA_XCLK_PWM_CHANNEL"):
+        assert config.syms[name].visibility == 0, name
+
+    for name in ("BSP_USING_PWM", "BSP_USING_PWMT1", "BSP_USING_PWMT2"):
+        expect_value(config, name, "n")
+    header = WORK / "rtconfig.h"
+    config.write_autoconf(str(header))
+    assert "#define CAMERA_XCLK_" not in header.read_text()
+
+    # Returning to a clocked sensor restores the board hardware defaults.
+    config.syms["SENSOR_USING_GC032A"].set_value("y")
+    expect_value(config, "CAMERA_XCLK_REQUIRED", "y")
+    expect_value(config, "CAMERA_XCLK_ENABLE", "y")
+    expect_value(config, "CAMERA_XCLK_PWM_DEVICE_NAME", "pwmt2")
+    expect_value(config, "CAMERA_XCLK_PWM_CHANNEL", "1")
+
+    config = load(extra_config="CONFIG_CAMERA_XCLK_ENABLE=n\n")
+    expect_no_warnings(config, "MCU XCLK disabled")
+    for name in ("CAMERA_XCLK_PWM_DEVICE_NAME", "CAMERA_XCLK_PWM_CHANNEL"):
+        assert config.syms[name].visibility == 0, name
+        expect_value(config, name, "")
+
+    config = load(model="ov2640", interface="spi1")
+    expect_no_warnings(config, "ArduCam FIFO clock")
+    expect_value(config, "CAMERA_XCLK_REQUIRED", "n")
+    expect_value(config, "CAMERA_XCLK_ENABLE", "n")
 
 
 if __name__ == "__main__":
@@ -277,5 +382,7 @@ if __name__ == "__main__":
     test_camera_off_disables_everything()
     test_component_absent_keeps_defaults_inert()
     test_component_owns_choices_without_string_mapping()
+    test_ark7128_bt656_formats()
+    test_xclk_follows_selected_source_requirement()
     print("kconfig_configdefault_test: PASS")
     sys.exit(0)
