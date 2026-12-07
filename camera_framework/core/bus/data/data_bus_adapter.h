@@ -50,6 +50,7 @@ typedef enum {
     BUS_TYPE_DVP,
     BUS_TYPE_SPI,
     BUS_TYPE_DCMI,
+    BUS_TYPE_BT656,
     BUS_TYPE_MAX,
 } bus_type_t;
 
@@ -203,6 +204,8 @@ typedef struct bus_adapter_ops {
      * destination. This short query may run with interrupts masked. It neither
      * pins the buffer nor performs cache maintenance. */
     int (*stream_frame_valid)(bus_adapter_t *self, const bus_stream_frame_t *frame);
+    /* Return a borrowed native frame after the application has finished using it. */
+    int (*release_stream_frame)(bus_adapter_t *self, const bus_stream_frame_t *frame);
     /* Optional bounded continuous JPEG capture. Receive frame_count frames in
      * one hardware run, discard earlier frames and notify once with the last
      * complete JPEG at buffer[0]. size is the total capture storage capacity;
@@ -280,6 +283,7 @@ int bus_adapter_start_stream(bus_adapter_t *self, const bus_stream_config_t *con
 
 /** @brief Return 1 for a currently readable generation; unsupported returns 0. */
 int bus_adapter_stream_frame_valid(bus_adapter_t *self, const bus_stream_frame_t *frame);
+int bus_adapter_release_stream_frame(bus_adapter_t *self, const bus_stream_frame_t *frame);
 
 /** @brief Call optional adapter dump_state hook. */
 void bus_adapter_dump_state(bus_adapter_t *self);
