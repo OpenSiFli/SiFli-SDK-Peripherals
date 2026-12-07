@@ -470,6 +470,11 @@ camera_change_settings(cam, &cfg);
 | `CAMERA_SW_JPEG`、`CAMERA_SW_JPEG_ENCODER` / `_DECODER`、`CAMERA_SW_JPEG_RUN_ON_HCPU` / `_ACPU` | 软件 JPEG 编解码 |
 | `BSP_USING_DCMI` | 并行 DVP（或 2-bit SPI 包模式）时**必须为 y**（`CAMERA_DVP_BACKEND_DCMI` 会自动 select，框架编译期强制检查） |
 
+XCLK 配置按 `CAMERA_XCLK_REQUIRED` 显示。选择 ARK7128/BT.656 或 ArduCam FIFO 时，
+`CAMERA_XCLK_ENABLE` 自动关闭，PWM 设备名与通道随之隐藏且失效。
+启用 MCU XCLK 后才显示 `CAMERA_XCLK_PWM_DEVICE_NAME` 和 `CAMERA_XCLK_PWM_CHANNEL`。
+板级已有的 PWM 默认值会在切换回需要主时钟的传感器时重新生效。
+
 ### 4.2 关键宏与常量
 
 | 宏 / 类型 | 定义位置 | 说明 |
@@ -1489,3 +1494,17 @@ pixformat 与 framesize 为 `(…)(rt_ubase_t)args`，quality 为 `(int)(rt_base
 
 采集与流控制不经过命令分发，由 `camera_device_ops_t` 的 `start_stream`、`stop_stream`
 与 `capture*` 承担。
+
+## 附录 E. ARK7128 与 BT.656 接入
+
+调用链为 `camera_handle -> ark7128_camera -> camera_sensor_runtime -> bt656_adapter -> SDK bt656 API`。框架的 `core/bus/data/bt656` 负责借用 SDK 帧并转发采集事件，单次采集时复制到调用方缓冲区。`core/driver/ark7128/ark7128_camera.c` 注册框架图像源能力和 runtime 操作。BT.656 接收器、decoder ops、ARK7128 寄存器表及芯片控制均由 SDK `customer/peripherals/camera/bt656` 实现和维护。
+
+ARK7128 的初始化和寄存器访问由 SDK 驱动通过 SDK 注册的 RT-I2C 设备完成。框架不复制寄存器表、不直接操作 HAL I2C，也不经由自身 SCCB 控制 ARK7128。ARK7128 无需 XCLK。
+
+选择 `SENSOR_USING_ARK7128` 后，框架启用 SDK BT.656 接收器和 ARK7128 解码器，并通过 `bt656` 适配器接入 camera runtime。框架的 `CAMERA_ARK7128_VIDEO_FORMAT` 单选菜单提供 `CAMERA_ARK7128_VIDEO_*` 制式选项。构建时在 C/C++ 源文件之前强制包含 `bt656_sdk_config.h`，将框架选择映射为 SDK `ARK7128_VIDEO_*` 宏，覆盖 SDK 菜单保存值。输出为 `PIXFORMAT_YUV422`，字节排列为 UYVY。CVBS NTSC 输出 720×240 单场，PAL 输出 720×288 单场。AHD 720P 输出 1280×720，支持 25/30 fps。图像源能力表按所选制式公开固定尺寸。
+
+SDK 接收器保留内部 DMA 帧池。适配器工作线程调用 SDK `bt656_get` 借出完整帧。连续流直接发布 SDK 帧，开流时调用方传入空缓冲指针，处理完成后调用 `camera_release_stream_frame` 归还帧。单次采集复制到调用方缓冲区，通过 `bt656_release` 归还 SDK 帧后发布完成通知。连续流通过 sequence 标记缓冲区有效期，应用在处理前后调用 `camera_stream_frame_is_valid`。停止与 DCMI/DMA 生命周期由 SDK 接收器 API 管理。单次采集复用公共 runtime 完成通知。
+
+SDK BT.656 驱动通过 `BSP_USING_BT656` 启用，并持有 DCMI 中断。该选项会启用 SDK 的 I2C1 依赖及 ARK7128 decoder 配置。SDK `BSP_USING_DCMI` 不可与 BT.656 同时启用。板级 `bsp_pinmux.c` 根据已生成的 `BSP_USING_BT656` 配置数据线、PCLK 与 I2C 引脚。LCD/SD 引脚复用需按实际接线检查。
+
+ARK7128 驱动始终通过 `PIXFORMAT_YUV422` 暴露 SDK BT.656 借出的原始 UYVY。需要 RGB565 的示例在应用侧调用示例自身的 EPIC helper，将借用帧直接转换到 PSRAM2 的 LCD 画布，完成后归还源帧。任一边超过面板时，同一次 EPIC 作业将完整帧缩放铺满屏幕，否则原尺寸居中。其他应用可直接消费 UYVY。CVBS 保留单场高度，AHD 使用 SDK 的 1280×720 帧池。预览吞吐需上板验证。

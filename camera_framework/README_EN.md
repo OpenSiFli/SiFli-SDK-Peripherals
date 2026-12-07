@@ -2,9 +2,9 @@
 
 [中文](README.md) | [English](README_EN.md)
 
-RT-Thread camera framework for the SiFli SF32 series, shipped as plain sources. It contains a `camera_handle` API layer, one of three sensor drivers (OV2640 / GC032A / BF30A2, picked in Kconfig), an SCCB/I2C control bus, three data paths (DCMI parallel DVP, DCMI SPI 2-bit packet mode, ArduCam SPI FIFO), and optional software ISP/JPEG.
+RT-Thread camera framework for the SiFli SF32 series, shipped as plain sources. It contains a `camera_handle` API layer, one of four image-source drivers (OV2640 / GC032A / BF30A2 / ARK7128, picked in Kconfig), an SCCB/I2C control bus, four data paths (DCMI parallel DVP, DCMI SPI 2-bit packet mode, ArduCam SPI FIFO, BT.656 embedded sync), and optional software ISP/JPEG.
 
-Pin muxing, pulls, drive strength and peripheral instances belong to the board (`customer/boards/<board>/bsp_pinmux.c` + `Kconfig.board`); the framework only uses RT-Thread device names and never carries a pin or device-name option of its own. Frame buffers are supplied by the caller — the framework reserves no PSRAM.
+Pin muxing, pulls, drive strength and peripheral instances belong to the board (`customer/boards/<board>/bsp_pinmux.c` + `Kconfig.board`); the framework only uses RT-Thread device names and never carries a pin or device-name option of its own. Frame buffers are supplied by the caller. The SDK BT.656 driver owns its internal DMA frame pool.
 
 ## Current Capabilities
 
@@ -29,7 +29,8 @@ camera_framework/
 │   │   ├── camera_driver_desc.[ch]      driver link section and discovery
 │   │   ├── camera_sensor_runtime.[ch]   shared capture/stream logic
 │   │   ├── camera_jpeg_assembler.[ch]   JPEG frame assembly
-│   │   └── {ov2640,gc032a,bf30a2}/      sensor drivers and register tables
+│   │   ├── {ov2640,gc032a,bf30a2}/      sensor drivers and register tables
+│   │   └── ark7128/                     camera ops bridge for SDK ARK7128
 │   └── bus/
 │       ├── control/sccb.[ch]            control bus (I2C)
 │       └── data/
@@ -421,3 +422,13 @@ DMA half transfer (HT) emits `CAMERA_STREAM_EVENT_HALF_FIRST`, and transfer comp
 In `HALF_FRAME` mode, `camera_stream_frame_is_valid()` compares only the notified half's generation against the latest HT/TC state, without polling DMA progress. `HALF_FIRST` expires at its corresponding TC, and `HALF_SECOND` expires at the next HT. Stop, error and restart invalidate old descriptors. Consumers must check validity before and after processing each half and perform the required cache maintenance. Publish an assembled image only after both halves with the same `sequence` have been processed successfully. A validity check does not prevent DMA from overwriting the buffer.
 
 Failed stop/close retains state and buffer references for retry. Buffers are returned only after successful shutdown. Single-shot completion runs on the system workqueue after hardware has stopped.
+
+## ARK7128 BT.656
+
+The XCLK menu follows `CAMERA_XCLK_REQUIRED`. Selecting ARK7128 disables MCU XCLK automatically. PWM device and channel settings appear when MCU XCLK is enabled.
+
+Select `SENSOR_USING_ARK7128` on SF32LB57x and choose a framework `CAMERA_ARK7128_VIDEO_*` input mode. The build force-includes `bt656_sdk_config.h` in C/C++ sources to map the framework selection to the SDK `ARK7128_VIDEO_*` macros, taking precedence over the SDK menu selection. The framework enables and calls the SDK BT.656 receiver and ARK7128 decoder APIs. The decoder uses the SDK's registered RT-I2C bus and requires no XCLK. Capture returns packed UYVY through `PIXFORMAT_YUV422`. CVBS delivers 720x240 NTSC or 720x288 PAL fields. AHD delivers 1280x720 at 25 or 30 fps.
+
+The SDK owns the BT.656/ARK7128 implementation and DCMI interrupt. For continuous streaming, the framework `bus_adapter` publishes borrowed SDK DMA frames as native UYVY through `PIXFORMAT_YUV422`. The caller supplies null stream buffer pointers and returns each consumed frame with `camera_release_stream_frame()`. Single-shot capture copies into the caller buffer. The screen example performs UYVY-to-RGB565 conversion through its example-local EPIC helper when the SDK single-task EPIC driver is available. Applications that need the original stream can consume UYVY directly without RGB conversion.
+
+The screen example's `src/camera/camera_blit.c` follows the SDK BT.656 example for EPIC submission and completion. Under `CAMERA_USING_BT656`, the example requests `PIXFORMAT_YUV422`, receives the original UYVY frame from the framework, then submits that frame to EPIC for RGB565 conversion directly into an LCD canvas and releases the source frame after completion. If either source dimension exceeds the panel, the same EPIC job scales the complete frame to fill the screen. Smaller frames are centered at their native size. The helper serializes submissions with a mutex and waits on a private semaphore signaled by the completion callback. The SDK invalidates the output cache before invoking the callback. Submission failure disables later EPIC jobs until reboot. A completion timeout logs an error after 100 ms and retains both buffers until the callback arrives. If completion never arrives, the example's capture and stop operations remain blocked because this SDK exposes no per-job abort API. Other applications can request and consume UYVY directly without using EPIC.

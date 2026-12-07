@@ -15,9 +15,9 @@
 可直接 `sdk.py sf-pkg build/upload` 的 SF-PKG 源码包：
 
 - `camera_handle` 高层接口（应用只依赖 `core/handle/camera_handle.h`）
-- 3 个传感器驱动：OV2640 / GC032A / BF30A2，Kconfig 里**单选一个**
+- 4 个图像源驱动：OV2640 / GC032A / BF30A2 / ARK7128，Kconfig 里**单选一个**
 - SCCB 控制总线（I2C；总线名与 pad 由板级给出）
-- 3 类数据通路：DCMI 并行 DVP、DCMI SPI 2-bit 包模式、ArduCam SPI FIFO 模组
+- 数据通路：DCMI 并行 DVP、DCMI SPI 2-bit 包模式、ArduCam SPI FIFO 模组、BT.656 嵌入同步
 - 可选软件 ISP / 软件 JPEG（`software/{isp,jpeg}`）
 
 驱动层通过 `camera_device_ops_t` 接入，数据总线通过 `bus_adapter_t` 接入；**一个固件只编译一个传感器驱动 + 一个数据总线后端**（见 `SConscript`）。
@@ -41,7 +41,8 @@ camera_framework/
 │   │   ├── camera_driver_desc.[ch]      驱动链接段与发现
 │   │   ├── camera_sensor_runtime.[ch]   采集/流公共逻辑
 │   │   ├── camera_jpeg_assembler.[ch]   JPEG 组帧
-│   │   └── {ov2640,gc032a,bf30a2}/      传感器驱动与寄存器表
+│   │   ├── {ov2640,gc032a,bf30a2}/      传感器驱动与寄存器表
+│   │   └── ark7128/                     SDK ARK7128 的 camera ops 桥接
 │   └── bus/
 │       ├── control/sccb.[ch]            控制总线（I2C）
 │       └── data/
@@ -49,6 +50,7 @@ camera_framework/
 │           ├── camera_xclk.[ch]         MCLK（只驱动板级声明的 PWM）
 │           ├── camera_xclk_calc.c       MCLK 周期计算
 │           ├── dcmi.c                   SDK DCMI：并行 DVP / 2-bit SPI 包模式
+│           ├── bt656/                   SDK BT.656 API 的 bus_adapter 桥接
 │           └── arducam_fifo*.c          SPI FIFO 模组后端
 ├── software/{isp,jpeg}/    软件 ISP 与 JPEG 编解码（含 vendor 源与 LICENSES）
 ├── examples/               可运行示例（take_photo / take_photo_to_screen / …）
@@ -135,7 +137,7 @@ Camera drivers (PKG_USING_CAMERA_FRAMEWORK)
 ├── Camera hardware
 │   ├── I2C device name            CAMERA_I2C_DEVICE_NAME
 │   ├── Camera XCLK (MCLK) output  CAMERA_XCLK_ENABLE
-│   └── XCLK PWM device name / channel
+│   └── XCLK PWM device name / channel（启用 XCLK 后显示）
 ├── Camera software ISP
 │   ├── ISP pipeline               Sensor hardware ISP only / Software ISP
 │   └── Camera software ISP execution core
@@ -236,9 +238,11 @@ type/prompt/default 检查。
 
 完整契约（板级符号清单、`BOARD_CAMERA_HW` 的用法、派生符号 `CAMERA_BOARD_HAS_MCLK` / `CAMERA_XCLK_REQUIRED`、验收 grep）见 `develop.md` §4.1、§4.3（板级 `Kconfig.board` 完整示例）与附录 A。
 
+XCLK 菜单按图像源的 `CAMERA_XCLK_REQUIRED` 显示。ARK7128/BT.656 和 ArduCam FIFO 使用自身时钟，MCU XCLK 自动关闭。PWM 设备名及通道在启用 MCU XCLK 后显示。
+
 ## 当前能力
 
-- 支持 `PIXFORMAT_JPEG`、`PIXFORMAT_RGB565`、`PIXFORMAT_YUV422`、`PIXFORMAT_RAW8`
+- 支持 `PIXFORMAT_JPEG`、`PIXFORMAT_RGB565`、`PIXFORMAT_YUV422`、`PIXFORMAT_RAW8`。ARK7128 驱动始终输出原始 UYVY（`PIXFORMAT_YUV422`），示例可按需要调用 EPIC 转换
 - 单帧采集：阻塞 `camera_capture_single`、带超时 `camera_capture_single_timeout`、异步 `camera_capture_single_async`
 - JPEG 连拍：`camera_capture_frames_timeout`（一次硬件运行收 count 帧，只保留最后一帧）
 - 双缓冲连续流 `camera_start_stream` / `camera_get_stream_frame`，以及由 DMA HT/TC 驱动的半帧模式 `camera_start_stream_mode`
