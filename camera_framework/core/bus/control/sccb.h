@@ -63,6 +63,9 @@ int sccb_read_bytes(uint8_t dev_addr,
  */
 int sccb_write(uint8_t dev_addr, uint8_t reg_addr, uint8_t data);
 
+/** Read one register and report transport errors separately from its value. */
+int sccb_read_checked(uint8_t dev_addr, uint8_t reg_addr, uint8_t *data);
+
 /** @brief Read one 8-bit register (0 on failure). */
 uint8_t sccb_read(uint8_t dev_addr, uint8_t reg_addr);
 
