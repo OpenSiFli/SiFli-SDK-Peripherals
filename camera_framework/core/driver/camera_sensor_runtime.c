@@ -33,6 +33,9 @@ static const camera_resolution_t s_resolutions[FRAMESIZE_INVALID] =
     { 1280,  720 },
     { 1280, 1024 },
     { 1600, 1200 },
+    {  240,  320 },
+    {  720,  240 },
+    {  720,  288 },
 };
 
 static void camera_sensor_stream_reset(camera_sensor_stream_t *stream)
@@ -246,7 +249,8 @@ static void camera_sensor_native_frame_ready(void *context,
     rt_hw_interrupt_enable(level);
 
     if (frame.error == RT_EOK &&
-        (frame.buffer_index == UINT8_MAX || frame.frame_size == 0 ||
+        ((frame.buffer_index == UINT8_MAX &&
+          runtime->data_bus->type != BUS_TYPE_BT656) || frame.frame_size == 0 ||
          frame.frame_size > frame.buffer_size))
     {
         return;
@@ -593,12 +597,14 @@ int camera_sensor_runtime_start_stream(camera_sensor_runtime_t *runtime,
     int ret;
 
     if (runtime == RT_NULL || !runtime->is_open || args == RT_NULL ||
-        args->buffers[0] == RT_NULL ||
+        (args->buffers[0] == RT_NULL &&
+         (runtime->data_bus == RT_NULL || runtime->data_bus->type != BUS_TYPE_BT656)) ||
         args->buffer_size == 0 || args->buffer_size > UINT32_MAX ||
         args->frame_callback == RT_NULL ||
         (args->mode != CAMERA_STREAM_MODE_FRAME &&
          args->mode != CAMERA_STREAM_MODE_HALF_FRAME) ||
-        (args->mode == CAMERA_STREAM_MODE_FRAME && args->buffers[1] == RT_NULL) ||
+        (args->mode == CAMERA_STREAM_MODE_FRAME && args->buffers[1] == RT_NULL &&
+         (runtime->data_bus == RT_NULL || runtime->data_bus->type != BUS_TYPE_BT656)) ||
         (args->mode == CAMERA_STREAM_MODE_HALF_FRAME && args->buffers[1] != RT_NULL))
     {
         return -RT_EINVAL;
@@ -718,8 +724,10 @@ rt_bool_t camera_sensor_runtime_stream_frame_is_valid(
           (frame->event_type == CAMERA_STREAM_EVENT_HALF_FIRST ||
            frame->event_type == CAMERA_STREAM_EVENT_HALF_SECOND))) &&
         frame->buffer != RT_NULL &&
-        frame->buffer_index < 2 &&
-        frame->buffer == runtime->stream.buffers[frame->buffer_index] &&
+        (runtime->data_bus != RT_NULL &&
+         ((runtime->data_bus->type == BUS_TYPE_BT656 && frame->buffer_index == UINT8_MAX) ||
+         (frame->buffer_index < 2 &&
+          frame->buffer == runtime->stream.buffers[frame->buffer_index]))) &&
         frame->buffer_size == runtime->stream.buffer_size &&
         frame->frame_size > 0 && frame->frame_size <= frame->buffer_size)
     {
@@ -736,6 +744,23 @@ rt_bool_t camera_sensor_runtime_stream_frame_is_valid(
     }
     rt_hw_interrupt_enable(level);
     return valid;
+}
+
+int camera_sensor_runtime_release_stream_frame(camera_sensor_runtime_t *runtime,
+                                              const camera_stream_frame_t *frame)
+{
+    bus_stream_frame_t bus_frame = {0};
+    if (runtime == RT_NULL || frame == RT_NULL || runtime->data_bus == RT_NULL ||
+        runtime->data_bus->type != BUS_TYPE_BT656 ||
+        frame->event_type != CAMERA_STREAM_EVENT_FRAME || frame->buffer == RT_NULL)
+        return -RT_EINVAL;
+    bus_frame.buffer = frame->buffer;
+    bus_frame.size = (uint32_t)frame->frame_size;
+    bus_frame.sequence = frame->sequence;
+    bus_frame.error = frame->error;
+    bus_frame.timestamp_ticks = frame->timestamp_ticks;
+    bus_frame.event_type = BUS_STREAM_EVENT_FRAME;
+    return bus_adapter_release_stream_frame(runtime->data_bus, &bus_frame);
 }
 
 int camera_sensor_get_resolution(framesize_t framesize,
