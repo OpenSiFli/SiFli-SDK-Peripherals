@@ -44,19 +44,25 @@ camera_framework/
 │   │   ├── {ov2640,gc032a,bf30a2}/      传感器驱动与寄存器表
 │   │   └── ark7128/                     SDK ARK7128 的 camera ops 桥接
 │   └── bus/
-│       ├── control/sccb.[ch]            控制总线（I2C）
+│       ├── control/sccb/                控制总线（I2C）
 │       └── data/
 │           ├── data_bus_adapter.[ch]    注册表与包装 API
 │           ├── camera_xclk.[ch]         MCLK（只驱动板级声明的 PWM）
 │           ├── camera_xclk_calc.c       MCLK 周期计算
-│           ├── dcmi.c                   SDK DCMI：并行 DVP / 2-bit SPI 包模式
+│           ├── dcmi/                    SDK DCMI：并行 DVP / 2-bit SPI 包模式
 │           ├── bt656/                   SDK BT.656 API 的 bus_adapter 桥接
-│           └── arducam_fifo*.c          SPI FIFO 模组后端
+│           ├── spi_stream/              SPI 连续接收
+│           └── arducam_fifo/            SPI FIFO 模组后端
 ├── software/{isp,jpeg}/    软件 ISP 与 JPEG 编解码（含 vendor 源与 LICENSES）
 ├── examples/               可运行示例（take_photo / take_photo_to_screen / …）
 ├── script/                 辅助脚本（如 hex 转 JPEG）
 └── tests/                  静态检查脚本与实板测试
 ```
+
+根目录的 `Kconfig` 和 `SConscript` 自动发现 `core/driver/`、`core/bus/control/`、
+`core/bus/data/` 的直接子目录。每个模块维护自己的 `Kconfig` 和 `SConscript`。
+传感器用 `Kconfig.module` 声明可选组合；新增数据后端也可用它为已有传感器补充组合。
+接入步骤见 `develop.md` 第 9、10 节，无需修改根目录名单或单独打包。
 
 `conanfile.py` 使用 `exports_sources = "*"`，因此整个目录都会进入包；**只有 `core/` 与
 `software/` 参与固件编译**，`examples/`、`script/`、`tests/` 只是文档与检查脚本，
@@ -131,10 +137,10 @@ scons -C camera_framework/examples/take_photo_to_screen/project \
 
 ```text
 Camera drivers (PKG_USING_CAMERA_FRAMEWORK)
-├── Camera selection
-│   ├── Camera model               OV2640 / GC032A / BF30A2（单选）
-│   └── <model> interface          按型号只显示支持的驱动方式
+├── Camera module                 OV2640 / GC032A / BF30A2 / ARK7128
+├── ARK7128 video input format    CVBS / AHD (ARK7128 only)
 ├── Camera hardware
+│   ├── SPI bus name               CAMERA_SPI_BUS_NAME (FIFO / SPI Stream)
 │   ├── I2C device name            CAMERA_I2C_DEVICE_NAME
 │   ├── Camera XCLK (MCLK) output  CAMERA_XCLK_ENABLE
 │   └── XCLK PWM device name / channel（启用 XCLK 后显示）
@@ -147,17 +153,17 @@ Camera drivers (PKG_USING_CAMERA_FRAMEWORK)
     └── Camera software JPEG execution core
 ```
 
-型号/接口是 choice，menuconfig 里只能选一个；`Camera hardware` 里的值通常由板级
+模组单选同时确定传感器和接口。`Camera hardware` 里的值通常由板级
 `configdefault` 提供，不需要用户手改。
 
 ### 定义与生成文件位置
 
 | 位置 | 内容 |
 | --- | --- |
-| `camera_framework/Kconfig` | 根开关 `PKG_USING_CAMERA_FRAMEWORK`、型号/接口 choice、`Camera hardware`、派生后端符号 |
+| `camera_framework/Kconfig` | 根开关 `PKG_USING_CAMERA_FRAMEWORK`、模组 choice、`Camera hardware`、派生后端符号 |
 | `camera_framework/software/isp/Kconfig` | `Camera software ISP` |
 | `camera_framework/software/jpeg/Kconfig` | `Camera software JPEG` |
-| `customer/boards/<board>/Kconfig.board` | 型号/接口默认值：`choice SENSOR_MODEL`、`choice CAMERA_<MODEL>_INTERFACE` 的 default-only stub；以及 `configdefault CAMERA_I2C_DEVICE_NAME` / `CAMERA_XCLK_*` |
+| `customer/boards/<board>/Kconfig.board` | `choice CAMERA_MODULE` 指定默认模组；`configdefault` 提供 I2C 和 XCLK 默认值 |
 | `project/Kconfig.proj` | 仓库内示例通过 `rsource "../../../Kconfig"` 引入组件；使用 SF-PKG 后组件改由 `sf-pkgs/Kconfig.conandeps` 引入 |
 | `project/proj.conf` | 工程级覆盖；在示例工程里 menuconfig 的修改保存到这里 |
 | `build_<board>_<core>/.config`、`rtconfig.h` | 构建生成的最终配置与宏，不要手工编辑 |
@@ -170,57 +176,36 @@ Camera drivers (PKG_USING_CAMERA_FRAMEWORK)
         → 构建生成的 .config / rtconfig.h
 ```
 
-- 板级只给默认值，最终型号/接口由组件里的 choice 决定。
-- 改了板级默认型号/接口后，如果 `proj.conf` 里已有显式的
-  `CONFIG_SENSOR_USING_*` / `CONFIG_CAMERA_<MODEL>_INTERFACE_*`，需要删掉对应行或在
-  menuconfig 里重选，否则旧值优先。
+- `proj.conf` 的显式模组选项优先于板级默认值。迁移时将旧的 `CONFIG_SENSOR_USING_*` 和
+  `CONFIG_CAMERA_<MODEL>_INTERFACE_*` 替换为一个 `CONFIG_CAMERA_MODULE_*`，例如
+  `CONFIG_CAMERA_MODULE_GC032A_SERIAL2BIT=y`。要跟随板级默认值则删除显式选择。
 - bootloader/ACPU 等子工程不 source 组件，`PKG_USING_CAMERA_FRAMEWORK` 未定义，
   板级 `configdefault` 自动 inactive，不会报 `defined without a type` /
   `active but undefined`。
 
-### 型号/接口默认值
+### 摄像头模组默认值
 
-- 型号是 `choice`，menuconfig 里只能选一个。完整 choice 由组件定义，板级只重开同名
-  choice 写默认值：
+在 `Camera drivers -> Camera module` 中选择实际接线对应的模组。未指定时默认 OV2640 DVP。
+板级将原来的型号和接口两个 choice 合并为一个，只写默认值，不重复定义成员：
 
-  ```kconfig
-  # customer/boards/<board>/Kconfig.board
-  if BSP_USING_CAMERA1 && PKG_USING_CAMERA_FRAMEWORK
-      choice SENSOR_MODEL
-          default SENSOR_USING_OV2640
-      endchoice
-  endif
-  ```
+```kconfig
+if BSP_USING_CAMERA1 && PKG_USING_CAMERA_FRAMEWORK
+    choice CAMERA_MODULE
+        default CAMERA_MODULE_OV2640_DVP
+    endchoice
+endif
+```
 
-  bootloader/ACPU 不 source 组件时，这个空 choice stub 的依赖为假，SDK 的
-  `check_undefined_configdefaults()` 会把它当作 inert，不再报
-  `defined without a prompt` / `default not contained in the choice`。
-  **不要**改用 `configdefault SENSOR_USING_*`（choice 成员 default 会被判为无效）。
-- 接口也是 `choice`，并且**按型号各有一个**：选中某个型号后，菜单只出现该型号支持的
-  驱动方式，不支持的项根本不会显示，不需要 `depends on A || B` 这种公共接口。
-- 板级只需给**当前默认型号**的接口 choice 写一个 default-only stub（本板默认 OV2640）：
-
-  ```kconfig
-  choice CAMERA_OV2640_INTERFACE
-      default CAMERA_OV2640_INTERFACE_DVP
-  endchoice
-  ```
-
-  完整接口 choice 在组件里；板级 stub 只改默认值，不能写 prompt/成员。其他型号不写
-  stub，使用组件的 fallback（OV2640/GC032A → DVP，BF30A2 → SPI1）。如果换型号后需要
-  不同的接口默认值，再把对应型号的 stub 加上即可。
-- 父级 `BSP_USING_CAMERA1` 只决定是否拉取组件；板级不定义接口 choice 的成员。
-
-数据总线 backend 由型号 + 接口自动推导（8-bit DVP → `CAMERA_DVP_BACKEND_DCMI`；
-2-bit SPI → `CAMERA_SERIAL_SPI_2BIT`，即同一个 DCMI 的 SPI 包模式；ArduCam →
-`CAMERA_USING_ARDUCAM_FIFO`），不需要手选。
+模组自动选择 `SENSOR_USING_*` 和 `CAMERA_USING_*`，不要直接配置这些隐藏宏。
+GC032A 2-bit Serial 使用 DCMI 包模式，不占用通用 SPI 实例。ArduCam FIFO 和 BF30A2
+共用 `Camera hardware -> SPI bus name`。板级可用 `configdefault CAMERA_SPI_BUS_NAME`
+指定 RT-Thread 总线名，工程也可用 `CONFIG_CAMERA_SPI_BUS_NAME="spi3"` 覆盖。未指定时留空，
+不会自动选择 SPI1。使用前须配置有效总线名，并确认 SPI 驱动支持所需的 DMA 方向。BF30A2 需要循环 RX，ArduCam FIFO 需要 RX/TX。DMA 通道由 SDK 管理，无需在板级指定。
 
 包源码由 `customer/peripherals/camera/sf-pkg.yaml` 在 `BSP_USING_CAMERA1=y` 时自动拉取；
 工程根需要有一个 `sf-pkg.yaml` 才会启用模块级依赖聚合。
 
-板级仍只提供值，不定义组件符号：`customer/boards/<board>/Kconfig.board` 用
-`choice SENSOR_MODEL` / `choice CAMERA_<MODEL>_INTERFACE` 的 default-only stub 给
-型号/接口默认值，用 `configdefault` 给 `CAMERA_I2C_DEVICE_NAME`、
+板级用 `configdefault` 给 `CAMERA_I2C_DEVICE_NAME`、
 `CAMERA_XCLK_ENABLE`、`CAMERA_XCLK_PWM_DEVICE_NAME/_CHANNEL` 提供默认值；最终选择仍由
 组件的 choice 完成。`bsp_pinmux.c` 负责 DVP/MCLK 引脚复用。
 

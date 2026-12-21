@@ -76,7 +76,7 @@
        │ camera_sensor_runtime_*()          │ sccb_init/write/read
 ┌──────▼────────────────────────────┐  ┌────▼─────────────────┐
 │ 总线注册表 core/bus/data           │  │ 控制总线 SCCB         │
-│ data_bus_adapter（名字 + 类型查找） │  │ core/bus/control      │
+│ data_bus_adapter（单实例注册校验） │  │ core/bus/control      │
 └──────┬────────────────────────────┘  └──────────────────────┘
        │ bus_adapter_ops_t
 ┌──────▼───────────────────────────────────────────────────┐
@@ -96,7 +96,7 @@
 | --- | --- |
 | 应用与传感器解耦 | 应用只包含 `camera_handle.h`，不感知传感器型号，也不需要 `ov2640.h` |
 | 驱动发现不写死 | 每个驱动用 `CAMERA_DRIVER_EXPORT(name, ops)` 把描述符放进链接段 `CameraDriverDescTab`，handle 用 `camera_driver_get_default_ops()` 取当前编译进来的那一个 |
-| 驱动不自己找总线 | 驱动只知道总线的**名字**（来自 Kconfig 的 `CAMERA_DATA_BUS_ADAPTER_NAME`）和**类型**，由 `bus_adapter_find()` 查找 |
+| 驱动不自己找总线 | 通过 `bus_adapter_current()` 获取已经注册的唯一后端 |
 | 切换摄像头＝改配置 | 传感器与接口都是 Kconfig 单选，换型号只需改 menuconfig 重新编译，应用代码不动 |
 | 帧缓冲走向随后端不同 | DCMI 后端（并行 DVP 与 2-bit SPI 包模式）由 DMA 直写调用方缓冲，并自行维护该缓冲的 cache：`camera_dcmi_prepare_locked()` 把 DMA 目标设成调用方 `buffer`，`camera_dcmi_arm_stream_locked()`（启动流前）和 `camera_dcmi_single_work()`（单帧/JPEG 收尾后）各做一次 `SCB_InvalidateDCache_by_Addr`，两处都**不做 clean**；ArduCAM 后端先写内部乒乓缓冲，再整理成完整帧交给应用缓冲（见第 5 节） |
 | 框架不提供分配器 | 没有 `psram_heap_*`；最终帧缓冲由应用或板级提供 |
@@ -128,14 +128,16 @@ camera_framework/
 │   │   ├── camera_driver_desc.[ch]   驱动链接段与发现
 │   │   ├── camera_sensor_runtime.[ch] 采集/流公共逻辑
 │   │   ├── camera_jpeg_assembler.[ch] JPEG 组帧
-│   │   └── {ov2640,gc032a,bf30a2}/   传感器驱动与寄存器表
+│   │   └── {ov2640,gc032a,bf30a2,ark7128}/   传感器驱动与寄存器表
 │   └── bus/
-│       ├── control/sccb.[ch]         控制总线
+│       ├── control/sccb/             控制总线
 │       └── data/
 │           ├── data_bus_adapter.[ch] 注册表与包装 API
 │           ├── camera_xclk.[ch]      MCLK 输出
-│           ├── dcmi.c                DVP(DCMI) / 2-bit SPI
-│           └── arducam_fifo*.c       SPI FIFO 模组
+│           ├── dcmi/                 DVP(DCMI) / 2-bit SPI
+│           ├── spi_stream/              SPI 连续接收
+│           ├── bt656/                   SDK BT.656 接收桥接
+│           └── arducam_fifo/         SPI FIFO 模组
 ├── software/{isp,jpeg}/    软件 ISP 与 JPEG 编解码（含 vendor 源与 LICENSES）
 ├── examples/               可运行示例（take_photo_to_screen 等）
 └── tests/                  框架测试
@@ -202,7 +204,7 @@ scons --board=<board> -j8               # 编译
 1. **接口选择不会自动持久化。** 框架的配置来自 `Kconfig` + 工程的 `proj.conf`，构建目录里的 `.config` 是**输出**而不是输入。只靠 menuconfig 选的接口，在下一次普通 `scons` 时会回到默认值。要让某个接口配置可复现，请写进工程的 `proj.conf`：
 
 ```conf
-CONFIG_CAMERA_OV2640_INTERFACE_ARDUCAM_FIFO=y
+CONFIG_CAMERA_MODULE_OV2640_ARDUCAM_FIFO=y
 ```
 
 2. **并行 DVP 只有 SDK DCMI 一个后端，组件不按 SoC 型号过滤。** 选择 `8-bit DVP` / `DVP` 接口后，`CAMERA_DVP_BACKEND_DCMI` 是隐藏符号（没有菜单项，无需选择），会自动 `select BSP_USING_DCMI`，该后端直接使用 SDK 的 `dcmi` 设备驱动；框架会在编译期 `#error` 要求 `BSP_USING_DCMI` 已启用，外设、DMA 通道和中断向量都由 SDK 驱动持有。是否有 DCMI 由板级负责：只有确实引出 DCMI 的板子才应打开 `BSP_USING_CAMERA1`；没有 DCMI 的板子不要启用相机。
@@ -401,32 +403,22 @@ camera_change_settings(cam, &cfg);
 
 ### 4.1 Kconfig 选项
 
-框架的型号、接口和相机硬件菜单都在 `camera_framework/Kconfig` 里
-（`Camera drivers -> Camera selection` / `Camera hardware`）。
+`camera_framework/Kconfig` 汇集各模块声明的型号、接口和硬件选项
+（`Camera drivers -> Camera module` / `Camera hardware`）。
 `BSP_USING_CAMERA1`（板级是否有 Camera 1 座子）声明在板级 `Kconfig.board`，
 `sf-pkg.yaml` 用它决定是否拉取组件；组件在 `BSP_USING_CAMERA1=y` 时默认打开
-`PKG_USING_CAMERA_FRAMEWORK`。组件 Kconfig 不再依赖 `SOC_SF32LB57X` 之类的 SoC
-型号符号，板子没有 DCMI 时不要打开 `BSP_USING_CAMERA1`。
+`PKG_USING_CAMERA_FRAMEWORK`。ARK7128 模组仅在 `SOC_SF32LB57X` 上可选。
 
 **传感器与接口**
 
 | 选项 | 类型 | 默认值 | 说明 |
 | --- | --- | --- | --- |
 | `PKG_USING_CAMERA_FRAMEWORK` | bool | y if BSP_USING_CAMERA1 | 框架使能符号（SF-PKG 入口），会 `select RT_USING_SYSTEM_WORKQUEUE` |
-| `SENSOR_USING_OV2640` / `SENSOR_USING_GC032A` / `SENSOR_USING_BF30A2` | choice | 板级同名 choice stub 的 `default` | 当前传感器，menuconfig 里只能选一个；完整 choice 在组件，板级只写 default stub |
-| `CAMERA_OV2640_INTERFACE_DVP` / `_SPI1` / `_SPI2` | choice | 板级同名 choice stub，兜底 DVP | OV2640 的驱动方式，仅在选中 OV2640 时显示 |
-| `CAMERA_GC032A_INTERFACE_DVP` / `_SERIAL2BIT` | choice | 板级同名 choice stub，兜底 DVP | GC032A 的驱动方式，仅在选中 GC032A 时显示 |
-| `CAMERA_BF30A2_INTERFACE_SPI1` / `_SPI2` | choice | 板级同名 choice stub，兜底 SPI1 | BF30A2 的驱动方式，仅在选中 BF30A2 时显示 |
-| `CAMERA_USING_DVP` / `_SERIAL` / `_SPI_MODULE` / `_ARDUCAM_FIFO` | 派生 bool | — | 由接口 choice 成员 `select`，不直接配置 |
+| `CAMERA_MODULE_*` | choice | `CAMERA_MODULE_OV2640_DVP` | 选择模组，板级可覆盖默认值 |
+| `SENSOR_USING_*` / `CAMERA_USING_*` | 隐藏 bool | — | 模组选择驱动和数据接口 |
+| `CAMERA_SPI_BUS_NAME` | string | 空 | 仅 ArduCam FIFO 和 BF30A2 可见；板级可通过 `configdefault` 提供总线名，DMA 通道由 SDK 管理 |
 
-> 型号和接口都是 `choice`，menuconfig 里天然只能选一个。完整 choice 由组件定义；
-> 板级只重开同名 choice 写默认值（`choice SENSOR_MODEL default ... endchoice` 以及
-> `choice CAMERA_<MODEL>_INTERFACE default ... endchoice`）。**不要**对 choice 成员直接写
-> `configdefault SENSOR_USING_*` / `CAMERA_<MODEL>_INTERFACE_*`：kconfiglib 会报
-> `default on the choice symbol ... will have no effect`，SDK 把 warning 当 error。
-> 接口按型号各有一个 choice：选中某个型号后，只显示该型号支持的驱动方式，不支持的项
-> 根本不会出现，不需要公共接口 + 一堆 `depends on A || B`。板级给的接口若该型号不支持，
-> 会自动退回该型号的兜底默认接口。
+> 板级只重开 `choice CAMERA_MODULE` 写默认值，不要对 choice 成员使用 `configdefault`。
 
 > 帧等待超时不再是菜单项，改由驱动自己的常量决定：
 > `OV2640_FRAME_TIMEOUT_MS`（30000）、`GC032A_FRAME_TIMEOUT_MS`（1000）、
@@ -439,17 +431,17 @@ camera_change_settings(cam, &cfg);
 
 **数据总线（通信形式）**
 
-型号选项和接口选项组合后，backend 自动推导：
+每个模组选中一个驱动和一个后端。硬件依赖由公共后端宏统一选择。
 
-| 传感器选项 | 该型号的接口选项 | 推导结果 |
+| 模组选项 | 驱动 | 数据接口 |
 | --- | --- | --- |
-| `SENSOR_USING_OV2640` | `CAMERA_OV2640_INTERFACE_DVP` | `CAMERA_USING_DVP` → `CAMERA_DVP_BACKEND_DCMI` |
-| `SENSOR_USING_OV2640` | `CAMERA_OV2640_INTERFACE_SPI1` / `_SPI2` | `CAMERA_USING_SPI_MODULE` + `CAMERA_USING_ARDUCAM_FIFO` |
-| `SENSOR_USING_GC032A` | `CAMERA_GC032A_INTERFACE_DVP` | `CAMERA_USING_DVP` → `CAMERA_DVP_BACKEND_DCMI` |
-| `SENSOR_USING_GC032A` | `CAMERA_GC032A_INTERFACE_SERIAL2BIT` | `CAMERA_USING_SERIAL` → `CAMERA_SERIAL_SPI_2BIT` |
-| `SENSOR_USING_BF30A2` | `CAMERA_BF30A2_INTERFACE_SPI1` / `_SPI2` | `CAMERA_USING_SPI_MODULE`（`CAMERA_SPI_BUS` 对应 spi1/spi2） |
+| `CAMERA_MODULE_OV2640_DVP` | `SENSOR_USING_OV2640` | `CAMERA_USING_DVP` |
+| `CAMERA_MODULE_OV2640_ARDUCAM_FIFO` | `SENSOR_USING_OV2640` | `CAMERA_USING_ARDUCAM_FIFO` |
+| `CAMERA_MODULE_GC032A_DVP` | `SENSOR_USING_GC032A` | `CAMERA_USING_DVP` |
+| `CAMERA_MODULE_GC032A_SERIAL2BIT` | `SENSOR_USING_GC032A` | `CAMERA_USING_SERIAL` |
+| `CAMERA_MODULE_BF30A2_SPI_STREAM` | `SENSOR_USING_BF30A2` | `CAMERA_USING_SPI_STREAM` |
+| `CAMERA_MODULE_ARK7128_BT656` | `SENSOR_USING_ARK7128` | `CAMERA_USING_BT656` |
 
-每个型号的 choice 只包含该型号支持的接口，所以不存在“GC032A + SPI1”这种非法组合；
 `SConscript` 仍会校验型号/接口各选一个，以及 `CAMERA_CONFIG_VALID` 为 y。
 
 > 引脚永远不是菜单项：复用/上下拉/驱动能力都在板级 `bsp_pinmux.c`；SPI 设备名、SPI 频率、FIFO scratch/worker 栈、2-bit 串行包格式都是驱动/后端常量。
@@ -479,12 +471,12 @@ XCLK 配置按 `CAMERA_XCLK_REQUIRED` 显示。选择 ARK7128/BT.656 或 ArduCam
 
 | 宏 / 类型 | 定义位置 | 说明 |
 | --- | --- | --- |
-| `CAMERA_DATA_BUS_ADAPTER_NAME` | `Kconfig` | 当前数据总线适配器名，驱动与总线共用 |
+| `CAMERA_BUS_TYPE` | 数据后端的 `SConscript` | 公共层注册时校验的接口类型 |
 | `CAMERA_DRIVER_EXPORT(name, ops)` | `camera_driver_desc.h` | 把驱动描述符放进链接段 `CameraDriverDescTab` |
 | `camera_device_ops_t` | `camera_handle_internal.h` | 传感器驱动对 Handle 层的实现契约 |
 | `camera_stream_start_args_t` | `camera_handle_internal.h` | Handle 层传给驱动的启动流参数 |
 | `bus_adapter_t` / `bus_adapter_ops_t` | `data_bus_adapter.h` | 数据总线适配器与操作表 |
-| `bus_type_t` | `data_bus_adapter.h` | `BUS_TYPE_DVP` / `BUS_TYPE_SPI` / `BUS_TYPE_DCMI` |
+| `bus_type_t` | `data_bus_adapter.h` | 适配器注册类型，普通新后端可用 `BUS_TYPE_GENERIC` |
 | `bus_status_t` | `data_bus_adapter.h` | `BUS_OK` / `BUS_ERR_*` |
 | `camera_sensor_runtime_config_t` | `camera_sensor_runtime.h` | 驱动交给运行时层的总线选择信息 |
 | `CMD_SET_PIXFORMAT` / `CMD_SET_FRAMESIZE` / `CMD_SET_QUALITY` | `core/driver/ov2640/ov2640.h` | OV2640 驱动内部命令 ID（仅这三个），不对业务层暴露（见附录 D） |
@@ -503,20 +495,15 @@ config BSP_USING_CAMERA1
     help
       Enable this in proj.conf for projects that have a camera on the
       Camera 1 connector. The sensor model and communication form are
-      selected under Camera drivers -> Camera selection in the
+      selected under Camera drivers -> Camera module in the
       camera_framework component.
 
 # 组件未拉取时 PKG_USING_CAMERA_FRAMEWORK 未定义，整个块为假：
 # 所有 configdefault 都是 inactive，bootloader/ACPU 不会误报。
 if BSP_USING_CAMERA1 && PKG_USING_CAMERA_FRAMEWORK
     # 完整 choice 在组件里；板级只重开同名 choice 写默认值
-    choice SENSOR_MODEL
-        default SENSOR_USING_OV2640
-    endchoice
-
-    # 只给当前默认型号写一个接口 default-only stub（其他型号用组件 fallback）
-    choice CAMERA_OV2640_INTERFACE
-        default CAMERA_OV2640_INTERFACE_DVP
+    choice CAMERA_MODULE
+        default CAMERA_MODULE_OV2640_DVP
     endchoice
 
     # 相机 I2C：只有总线名，没有引脚
@@ -542,11 +529,7 @@ endmenu
 1. **只出现组件符号、板级符号和 SDK 符号**：`BSP_USING_DCMI`、`BSP_USING_PWM(T2)`
    是 SDK 域，`BOARD_*` 是板级；**不能出现** `CAMERA_FRAMEWORK_*` /
    `CAMERA_USING_*`。
-2. **型号/接口都用 default-only 同名 choice**：板级写
-   `choice SENSOR_MODEL default ... endchoice` 和
-   `choice CAMERA_<MODEL>_INTERFACE default ... endchoice`，完整 choice 在组件；
-   bootloader/ACPU 里空 stub 依赖为假，由新版 kconfiglib 视为 inert。**不要**写
-   `configdefault SENSOR_USING_*` 或对接口 choice 成员写 `configdefault`。
+2. **默认模组**：板级在 `choice CAMERA_MODULE` 中只写 `default`，完整 choice 在组件。
 3. **`PKG_USING_CAMERA_FRAMEWORK` 守卫不能省**：bootloader/ACPU 不 source 组件，
    未定义符号让整块为假；否则 active 的 `configdefault` 会触发
    `configdefault for ... is active ... but the symbol has no 'config' or
@@ -557,8 +540,8 @@ endmenu
 5. **模组自带晶振**时不要打开 `CAMERA_XCLK_ENABLE`，而是在板级声明
    `config CAMERA_XCLK_EXTERNAL_OSC` + `bool`，框架的需求检查才会放过它。
 6. **验证**：编译后
-   `grep -E "SENSOR_USING_|CAMERA_OV2640_INTERFACE|CAMERA_XCLK|BSP_USING_PWMT2" build_<board>_hcpu/rtconfig.h`，
-   期望 `SENSOR_USING_OV2640=y`、`CAMERA_OV2640_INTERFACE_DVP=y`、`CAMERA_XCLK_ENABLE=y`、
+   `grep -E "SENSOR_USING_|CAMERA_MODULE_OV2640|CAMERA_XCLK|BSP_USING_PWMT2" build_<board>_hcpu/rtconfig.h`，
+   期望 `SENSOR_USING_OV2640=y`、`CAMERA_MODULE_OV2640_DVP=y`、`CAMERA_XCLK_ENABLE=y`、
    `CAMERA_XCLK_PWM_DEVICE_NAME="pwmt2"`、`CAMERA_XCLK_PWM_CHANNEL=1`、
    `BSP_USING_PWMT2=y`；板级目录里再
    `grep -rnE "CAMERA_FRAMEWORK_|CAMERA_USING_" customer/boards/`，应无输出。
@@ -813,34 +796,24 @@ camera_handle_status_t camera_deinit(camera_handler_instance_t **instance);
 
 ## 7. 源码选择与后端矩阵
 
-`camera_framework/SConscript` 的规则：**一个配置只编译一个数据总线后端 + 一个传感器驱动**。
-
-```python
-if GetDepend('CAMERA_USING_DVP'):
-    src += ['./core/bus/data/dcmi.c']
-elif GetDepend('CAMERA_USING_SERIAL'):
-    src += ['./core/bus/data/dcmi.c']
-elif GetDepend('CAMERA_USING_ARDUCAM_FIFO'):
-    src += ['./core/bus/data/arducam_fifo*.c']
-```
+`camera_framework/SConscript` 只编译公共层，按目录名排序执行 `core/driver/`、
+`core/bus/control/` 和 `core/bus/data/` 下一级子目录的 `SConscript`。
+模块通过 `DefineGroup(..., depend=[...])` 控制源码与头文件路径；禁用时返回空组。
+框架启用后必须恰好有一个驱动和一个数据后端返回非空组。控制总线按驱动需要启用。
+数据后端还返回预期的 `bus_type`，框架将它作为 `CAMERA_BUS_TYPE` 仅传给公共源码，
+`bus_adapter_register()` 据此校验类型并拒绝第二个实例。
 
 当前可选组合：
 
 | 传感器接口 | 采集方式 | 编译的后端 | 注册名 / 类型 | 引脚复用责任 |
 | --- | --- | --- | --- | --- |
-| OV2640 / GC032A `8-bit DVP` | SDK DCMI device driver | `dcmi.c` | `CAMERA_DATA_BUS_ADAPTER_NAME`（默认 `"dvp"`）/ `BUS_TYPE_DVP` | **板级** `bsp_pinmux.c`（`BSP_USING_DCMI` 块） |
-| GC032A `2-bit SPI` | DCMI SPI 2-bit packet mode | `dcmi.c`（`CAMERA_SERIAL_SPI_2BIT`） | `"dcmi"` / `BUS_TYPE_SPI` | **板级** `bsp_pinmux.c`（`BSP_USING_DCMI` 块，CLK/DI0/DI1） |
-| OV2640 `Arducam SPI FIFO` | 模组自带 FIFO | `arducam_fifo.c` + `arducam_fifo_controller.c` | `"arducam_fifo"` / `BUS_TYPE_SPI` | **板级**（SPI pad）；传感器驱动只管 SCCB |
-| BF30A2 | 模组自带 SPI 输出 | `bf30a2.c` 驱动 + SPI | 见驱动内声明 | **板级**（SPI + RESET pad） |
+| OV2640 / GC032A `8-bit DVP` | SDK DCMI device driver | `dcmi.c` | `"dvp"`/ `BUS_TYPE_DVP` | **板级** `bsp_pinmux.c`（`BSP_USING_DCMI` 块） |
+| GC032A `2-bit SPI` | DCMI SPI 2-bit packet mode | `dcmi.c`（`CAMERA_SERIAL_SPI_2BIT`） | `"dcmi"` / `BUS_TYPE_SERIAL_2BIT` | **板级** `bsp_pinmux.c`（`BSP_USING_DCMI` 块，CLK/DI0/DI1） |
+| OV2640 `Arducam SPI FIFO` | 模组自带 FIFO | `arducam_fifo.c` + `arducam_fifo_controller.c` | `"arducam_fifo"` / `BUS_TYPE_ARDUCAM_FIFO` | **板级**（SPI pad）；传感器驱动只管 SCCB |
+| BF30A2 | SPI 连续接收 | `spi_stream.c` | `"spi_stream"` / `BUS_TYPE_SPI_STREAM` | **板级**（SPI + RESET pad） |
+| ARK7128 | SDK BT.656 | `bt656_adapter.c` | `"bt656"` / `BUS_TYPE_BT656` | **板级**（BT.656 与 I2C） |
 
-> 采图路径依赖板级是否提供 DCMI/SPI：板子没有 DCMI 时不要打开
-> `BSP_USING_CAMERA1`。GPIO 采样 + 定时器 DMA 的 2-bit 串行实现
-> （`camera_serial*.c`）已整体删除。
-
-其他与源码选择相关的配置：
-
-- `CAMERA_DATA_BUS_ADAPTER_NAME`：由 Kconfig 根据所选接口自动解析，**驱动与总线双方都用它**，不要手写常量。
-- 控制总线（SCCB）、XCLK 与软件 ISP/JPEG 的开关见附录 A。
+SCCB、XCLK 与软件 ISP/JPEG 的开关见附录 A。
 
 ---
 
@@ -854,15 +827,15 @@ elif GetDepend('CAMERA_USING_ARDUCAM_FIFO'):
 | 驱动发现 | `core/driver/camera_driver_desc.h/.c` | 驱动通过 `CAMERA_DRIVER_EXPORT(name, ops)` 把描述符放进链接段 `CameraDriverDescTab`；handle 用 `camera_driver_get_default_ops()` 取当前编译进来的驱动 | `CAMERA_DRIVER_EXPORT` |
 | 传感器驱动 | `core/driver/<sensor>/*.c` | 声明能力与默认配置；操作寄存器（SCCB）；把 `pixformat/framesize/quality` 落到具体寄存器或模式表；实现采集/流 | `camera_device_ops_t` |
 | 传感器运行时 | `core/driver/camera_sensor_runtime.h/.c` | 采集/流的公共逻辑：帧信号量、超时、异步回调派发、JPEG 组帧、总线模式切换 | `camera_sensor_runtime_*()` |
-| 总线注册表 | `core/bus/data/data_bus_adapter.h/.c` | 静态注册表与按“名字 + 类型”查找；`bus_adapter_*` 包装函数统一做 `self/ops` 校验 | `bus_adapter_register/find`、`bus_adapter_*` |
-| 数据总线实现 | `core/bus/data/{dcmi,arducam_fifo}.c` | 真正搬像素：外设/DMA 配置、缓冲乒乓、帧边界、模式切换 | `bus_adapter_ops_t` |
-| 控制总线 | `core/bus/control/sccb.c` | SCCB（I2C）读写（pad 由板级复用） | `sccb_init(&config)`、`sccb_write/read*` |
+| 总线注册表 | `core/bus/data/data_bus_adapter.h/.c` | 单实例注册与类型检查；`bus_adapter_*` 包装函数统一做 `self/ops` 校验 | `bus_adapter_register/current`、`bus_adapter_*` |
+| 数据总线实现 | `core/bus/data/<backend>/` | 真正搬像素：外设/DMA 配置、缓冲乒乓、帧边界、模式切换 | `bus_adapter_ops_t` |
+| 控制总线 | `core/bus/control/sccb/sccb.c` | SCCB（I2C）读写（pad 由板级复用） | `sccb_init(&config)`、`sccb_write/read*` |
 | XCLK | `core/bus/data/camera_xclk.c` | 只驱动板级声明的那一个 PWM 设备/通道（`CAMERA_XCLK_PWM_DEVICE_NAME` / `_CHANNEL`），不碰 pad；传感器需要时钟而板级没给时编译期 `#error`，板级声明 `CAMERA_XCLK_EXTERNAL_OSC` 或传感器不需要时钟时是空操作 | `camera_xclk_start(hz)` / `camera_xclk_stop(void)` |
 | 软件 ISP/JPEG | `software/isp`、`software/jpeg` | 可选的后处理与编解码，独立于传感器与总线 | 见各自 README |
 
 关键约定：
 
-- **驱动不自己找总线实现**：`camera_sensor_runtime_open()` 内部用 `bus_adapter_find(config->adapter_name)` 并按 `adapter_type` 校验；名字来自 Kconfig 生成的 `CAMERA_DATA_BUS_ADAPTER_NAME`，类型由驱动按所选接口声明（如 `BUS_TYPE_DVP` / `BUS_TYPE_SPI`）。
+- **驱动不自己找总线实现**：`camera_sensor_runtime_open()` 通过 `bus_adapter_current()` 使用已经注册的后端。
 - **总线实现不关心是谁在用**：同一份 `dcmi.c` 既能做 8-bit DVP，也能做 2-bit SPI 包模式，只是编译期宏和 `.type` 不同。
 - **板级代码只在必须的地方出现**：DCMI 系列的 DVP/MCLK pad 由开发板自己的 `bsp_pinmux.c`（`BSP_USING_DCMI` 块）复用，应用不提供 `HAL_DCMI_MspInit()`；SPI 系列（ArduCAM / BF30A2）的 pad 同样由板级复用，适配器只用总线名。
 
@@ -924,34 +897,41 @@ DMA 半传输（HT）产生 `CAMERA_STREAM_EVENT_HALF_FIRST`，全传输（TC）
 
 ### 步骤 0：先判断是“替换”还是“并存”
 
-`Active camera sensor` 是**单选**：一个固件只绑定一个传感器驱动。多个驱动可以同时存在于源码树里，靠 Kconfig 选择，但运行时只有一个是激活的（驱动内部多为单实例静态状态）。
+`Camera module` 是**单选**：一个固件只绑定一个传感器驱动。多个驱动可以同时存在于源码树里，靠 Kconfig 选择，但运行时只有一个是激活的（驱动内部多为单实例静态状态）。
 
-### 步骤 1：Kconfig + SConscript 接线
+### 步骤 1：在 `core/driver/my_sensor/` 声明模块
+
+`Kconfig.module` 由根菜单在 `choice CAMERA_MODULE` **内部**加载，只放可选组合。每个组合只声明一次。
+
+```kconfig
+config CAMERA_MODULE_MY_SENSOR_DVP
+    bool "MY_SENSOR (8-bit DVP)"
+    select SENSOR_USING_MY_SENSOR
+    select CAMERA_USING_DVP
+    select CAMERA_XCLK_REQUIRED
+```
+
+同目录 `Kconfig` 在单选之外加载。需要 SCCB 的驱动选择 `CAMERA_USING_SCCB`；
+优先使用软件 ISP 时可选择 `CAMERA_PREFER_SOFTWARE_ISP`。板级默认值仍由 `Kconfig.board` 指定。
 
 ```kconfig
 config SENSOR_USING_MY_SENSOR
-    bool "Use MY_SENSOR"
-
-choice
-    prompt "MY_SENSOR output interface"
-    depends on SENSOR_USING_MY_SENSOR
-    default CAMERA_MY_SENSOR_INTERFACE_DVP
-config CAMERA_MY_SENSOR_INTERFACE_DVP
-    bool "8-bit DVP"
-config CAMERA_MY_SENSOR_INTERFACE_SPI
-    bool "2-bit SPI"
-endchoice
-
-config CAMERA_USING_DVP
     bool
-    default y if CAMERA_MY_SENSOR_INTERFACE_DVP
+    select CAMERA_USING_SCCB
 ```
+
+同目录 `SConscript` 只返回本驱动的源文件组：
 
 ```python
-elif GetDepend('SENSOR_USING_MY_SENSOR'):
-    src += Glob('./core/driver/my_sensor/*.c')
-    include += ['./core/driver/my_sensor']
+from building import *
+
+group = DefineGroup('Camera_MY_SENSOR', Glob('*.c'),
+                    depend=['SENSOR_USING_MY_SENSOR'], CPPPATH=[GetCurrentDir()])
+Return('group')
 ```
+
+新增控制总线时，在 `core/bus/control/<name>/` 用同样的方式声明开关、编译组和自己的控制 API，
+由使用它的驱动选择。SDK 已经负责寄存器访问的模组无需编入 SCCB。
 
 ### 步骤 2：声明能力表与默认配置
 
@@ -995,8 +975,6 @@ static const my_sensor_hw_config_t s_hw_config = {
         .max_hz     = MY_SENSOR_SCCB_MAX_HZ,      /* 驱动常量 */
     },
     .runtime = {
-        .adapter_name     = CAMERA_DATA_BUS_ADAPTER_NAME,   /* 不要手写常量 */
-        .adapter_type     = BUS_TYPE_DVP,                   /* 与接口选择一致 */
         .frame_timeout_ms = MY_SENSOR_FRAME_TIMEOUT_MS,     /* 驱动常量 */
         .default_config   = &s_default_config,
 #if defined(MY_SENSOR_2BIT_SERIAL)
@@ -1074,8 +1052,8 @@ Handle 层会自动扫描到这个描述符，**不需要改 `camera_handle.c`**
 
 | 陷阱 | 正确做法 |
 | --- | --- |
-| 驱动写完，menuconfig 里没有入口 | 先补 `camera_framework/Kconfig` |
-| menuconfig 有选项，但整个框架不编译 | 检查 `camera_framework/SConscript` 的源码选择分支 |
+| 驱动写完，menuconfig 里没有入口 | 检查驱动目录的 `Kconfig.module` 及其依赖 |
+| menuconfig 有选项，但驱动不编译 | 检查本模块 `SConscript` 的 `depend` 和对应的 `select` |
 | 编译进来了但 `init` 选不到驱动 | 检查是否用了 `CAMERA_DRIVER_EXPORT`，以及链接脚本是否保留 `CameraDriverDescTab` |
 | 用 `INIT_DEVICE_EXPORT` 自注册设备 | 当前没有 RT-Thread camera 设备注册路径，只用 `CAMERA_DRIVER_EXPORT` |
 | 改 `pixformat` 只配传感器、不切总线模式 | 驱动需同步把像素格式映射为 `bus_capture_mode_t` 并 `bus_adapter_set_mode()` |
@@ -1092,26 +1070,39 @@ Handle 层会自动扫描到这个描述符，**不需要改 `camera_handle.c`**
 - **谁复用引脚？** 一律由**开发板**的 `bsp_pinmux.c` 在对应的 `BSP_USING_xxx` 块里复用，框架只通过 RT-Thread 设备名使用外设，**不允许**适配器自己 `HAL_PIN_Set`（参考 `dcmi.c` 使用 SDK `drv_dcmi.c`、`arducam_fifo.c` 只用总线名）。
 - **需要哪些参数？** 把这些参数做成 Kconfig 选项（包长、marker、同步字、SPI 频率），不要写死在代码里。
 
-### 步骤 1：Kconfig 接线
+### 步骤 1：在 `core/bus/data/my_bus/` 声明接口
+
+`Kconfig` 声明隐藏开关、有效后端标志和需要的 SDK 外设：
 
 ```kconfig
 config CAMERA_USING_MY_BUS
     bool
-    default y if CAMERA_MY_SENSOR_INTERFACE_MY_MODE
-
-config CAMERA_DATA_BUS_ADAPTER_NAME
-    string
-    default "my_bus" if CAMERA_USING_MY_BUS      # 名字必须与适配器里 .name 一致
+    select CAMERA_CONFIG_VALID
 ```
 
-同一个 `string` 符号可以有多个 `default ... if ...` 分支；把新分支放在合适的优先级上。
+如果已有传感器支持此协议，同目录可添加 `Kconfig.module`，声明新组合；若传感器目录已声明，不要重复定义。
 
-### 步骤 2：SConscript 加分支
+```kconfig
+config CAMERA_MODULE_MY_SENSOR_MY_BUS
+    bool "MY_SENSOR (My Bus)"
+    select SENSOR_USING_MY_SENSOR
+    select CAMERA_USING_MY_BUS
+```
+
+### 步骤 2：同目录 `SConscript` 返回源码组和接口类型
 
 ```python
-elif GetDepend('CAMERA_USING_MY_BUS'):
-    src += ['./core/bus/data/my_bus.c']
+from building import *
+
+bus_type = 'BUS_TYPE_GENERIC'
+group = DefineGroup('Camera_MY_BUS', Glob('*.c'),
+                    depend=['CAMERA_USING_MY_BUS'], CPPPATH=[GetCurrentDir()])
+Return('group', 'bus_type')
 ```
+
+普通后端可直接用 `BUS_TYPE_GENERIC`，不必扩充公共枚举。一个后端支持多种逻辑接口时，在自己的脚本里校验互斥并返回相应类型，参考 `dcmi/SConscript`。
+默认使用调用方帧缓冲；主动出借并回收缓冲的后端设置 `BUS_CAP_BORROWED_FRAMES`，
+逐块通知 JPEG 数据的后端设置 `BUS_CAP_JPEG_CHUNKS`。
 
 ### 步骤 3：实现适配器
 
@@ -1186,8 +1177,8 @@ static const bus_adapter_ops_t s_my_bus_ops = {
 };
 
 static bus_adapter_t s_my_bus_adapter = {
-    .name = CAMERA_DATA_BUS_ADAPTER_NAME,
-    .type = BUS_TYPE_SPI,                     /* 按协议选 bus_type_t */
+    .name = "my_bus",
+    .type = BUS_TYPE_GENERIC,  /* 与本目录 SConscript 返回的类型一致 */
     .ops  = &s_my_bus_ops,
     .priv = &s_my_bus,
 };
@@ -1221,7 +1212,7 @@ INIT_BOARD_EXPORT(my_bus_register);           /* 开机自动注册 */
 
 ### 步骤 5：通用 checklist
 
-- [ ] `.name` 与 Kconfig 的 `CAMERA_DATA_BUS_ADAPTER_NAME` 一致；`.type` 用现有 `bus_type_t`
+- [ ] `.name` 用于诊断；`.type` 与本模块 `SConscript` 返回的类型一致
 - [ ] 用 `INIT_BOARD_EXPORT()` 注册，注册失败要有日志
 - [ ] 长度/对齐校验（建议 64 字节对齐）
 - [ ] 所有返回码用 `BUS_OK` / `BUS_ERR_*`，不要混用 RT-Thread 错误码
@@ -1338,7 +1329,7 @@ INIT_BOARD_EXPORT(my_bus_register);           /* 开机自动注册 */
 | 编译报 `The camera DCMI backend requires the SDK DCMI driver: enable BSP_USING_DCMI` | `BSP_USING_DCMI` 没打开；应让 `CAMERA_DVP_BACKEND_DCMI` / `CAMERA_SERIAL_SPI_2BIT` 自动 select 它。组件不再按 SoC 型号过滤，但板子没有 DCMI 时不要打开 `BSP_USING_CAMERA1` |
 | `camera_handler_instance_init()` 返回 `CAMERA_ERRORRESOURCE` | 没有可用驱动：确认 `Camera drivers` 里选中了传感器，且链接脚本保留了 `CameraDriverDescTab` section |
 | `camera_handler_instance_init()` 返回 `CAMERA_ERROR` | 驱动 open 失败：优先看 SCCB/I2C、引脚、XCLK 与传感器 ID 读取，而不是上层参数 |
-| 日志出现 `adapter not found` 或总线类型不匹配 | Kconfig 选的接口与驱动声明的总线类型不一致；检查 `Data bus settings` 与 `CAMERA_DATA_BUS_ADAPTER_NAME` |
+| 后端未注册或注册时类型不匹配 | 检查后端的 `SConscript`、`.type` 和 `INIT_BOARD_EXPORT()` |
 | 改完 menuconfig，下一次 `scons` 又变回去了 | 接口选择要写进工程的 `proj.conf`（见 3.2 节） |
 | SCCB 扫描能看到地址，但读寄存器全是 `0xFF`、写不进 | 典型的“相机还没被放通”：外挂模块（如 ArduCAM）需要先做控制器握手再访问相机 SCCB，见第 11 节 |
 | 帧一直超时 | 数据链路没起来：DVP 要确认开发板 `bsp_pinmux.c` 的 `BSP_USING_DCMI` 块已复用相机 pad 且 `BSP_USING_DCMI` 已打开，SPI FIFO 要确认模块握手成功；超时值本身在驱动常量（`*_FRAME_TIMEOUT_MS`）里，不够就改驱动 |
@@ -1392,12 +1383,11 @@ INIT_BOARD_EXPORT(my_bus_register);           /* 开机自动注册 */
 | 符号 | 类型 | 含义 |
 | --- | --- | --- |
 | `PKG_USING_CAMERA_FRAMEWORK` | bool | 框架总开关（`Camera drivers` 菜单，SF-PKG 入口符号；`BSP_USING_CAMERA1=y` 时默认打开） |
-| `SENSOR_USING_OV2640` / `SENSOR_USING_GC032A` / `SENSOR_USING_BF30A2` | choice | 传感器，单选；完整 choice 在组件，板级只写 default-only 同名 choice |
-| `CAMERA_OV2640_INTERFACE_*` / `CAMERA_GC032A_INTERFACE_*` / `CAMERA_BF30A2_INTERFACE_*` | choice | 每个型号独立的接口 choice，只显示该型号支持的项；板级只写 default-only 同名 choice |
-| `CAMERA_USING_DVP` / `CAMERA_USING_SERIAL` / `CAMERA_USING_SPI_MODULE` / `CAMERA_USING_ARDUCAM_FIFO` | 派生 bool | 后端大类（由型号 + 接口自动置位，不要手改） |
+| `CAMERA_MODULE_*` | choice | 模组单选，板级只写默认值 |
+| `SENSOR_USING_*` / `CAMERA_USING_*` | 隐藏 bool | 由模组选中驱动和后端 |
 | `CAMERA_DVP_BACKEND_DCMI` | bool（隐藏，无提示） | 并行 DVP 的唯一实现：SDK `dcmi` 设备驱动（自动 `select BSP_USING_DCMI`；不依赖 SoC 型号） |
 | `CAMERA_SERIAL_SPI_2BIT` | bool（隐藏） | 2-bit 采集的唯一实现：DCMI SPI 包模式（自动 `select BSP_USING_DCMI`；不依赖 SoC 型号）；GPIO 采样后端已删除 |
-| `CAMERA_DATA_BUS_ADAPTER_NAME` | string | 当前数据总线适配器名（驱动与总线共用） |
+| `CAMERA_USING_SCCB` | 隐藏 bool | 由需要 SCCB 的传感器选中 |
 | `CAMERA_BOARD_HAS_MCLK` | bool（隐藏，派生） | 板级给了 MCLK：`default y if CAMERA_XCLK_ENABLE`。框架只读板级符号，反向不成立 |
 | `CAMERA_XCLK_REQUIRED` | bool（隐藏，派生） | 编进来的传感器需要主时钟（OV2640 走 ArduCam FIFO 时不算；GC032A/BF30A2 总是需要） |
 | `CAMERA_ISP_HARDWARE` / `CAMERA_ISP_SOFTWARE` | choice | ISP 走传感器自带还是软件管线 |
@@ -1407,11 +1397,10 @@ INIT_BOARD_EXPORT(my_bus_register);           /* 开机自动注册 */
 
 > 型号、接口、相机硬件和软件 ISP/JPEG 的完整菜单由 `camera_framework/Kconfig` 持有。
 >
-> 板级通过 default-only 的 `choice SENSOR_MODEL` / `choice CAMERA_<MODEL>_INTERFACE`
-> 写型号/接口默认值，通过 `configdefault` 给 `CAMERA_I2C_DEVICE_NAME`、
+> 板级通过 `choice CAMERA_MODULE` 写模组默认值，通过 `configdefault` 给 `CAMERA_I2C_DEVICE_NAME`、
 > `CAMERA_XCLK_ENABLE`、`CAMERA_XCLK_PWM_DEVICE_NAME`、`CAMERA_XCLK_PWM_CHANNEL`
 > 提供默认值；型号/接口的最终选择由组件里的 choice 完成。**不要**写
-> `configdefault SENSOR_USING_*` / `configdefault CAMERA_<MODEL>_INTERFACE_*`
+> `configdefault CAMERA_MODULE_*`
 > （choice 成员 default 会被 kconfiglib 判为无效并报警，构建把 warning 当 error）。
 > 这些 `configdefault` 统一放在
 > `if BSP_USING_CAMERA1 && PKG_USING_CAMERA_FRAMEWORK` 里。
@@ -1460,14 +1449,16 @@ camera_framework/
 │   ├── driver/
 │   │   ├── camera_driver_desc.[ch]      驱动链接段与发现
 │   │   ├── camera_sensor_runtime.[ch]   采集/流公共逻辑
-│   │   └── {ov2640,gc032a,bf30a2}/      传感器驱动与寄存器表
+│   │   └── {ov2640,gc032a,bf30a2,ark7128}/      传感器驱动与寄存器表
 │   └── bus/
-│       ├── control/sccb.[ch]            控制总线
+│       ├── control/sccb/                控制总线
 │       └── data/
 │           ├── data_bus_adapter.[ch]    注册表与包装 API
 │           ├── camera_xclk.[ch]         MCLK
-│           ├── dcmi.c                   DVP(DCMI) / 2-bit SPI
-│           └── arducam_fifo*.c          SPI FIFO 模组
+│           ├── dcmi/                    DVP(DCMI) / 2-bit SPI
+│           ├── spi_stream/              SPI 连续接收
+│           ├── bt656/                   SDK BT.656 接收桥接
+│           └── arducam_fifo/            SPI FIFO 模组
 ├── software/{isp,jpeg}/    软件 ISP 与 JPEG 编解码（含 vendor 源与 LICENSES）
 ├── examples/               可运行示例
 └── tests/                  框架测试
@@ -1501,7 +1492,7 @@ pixformat 与 framesize 为 `(…)(rt_ubase_t)args`，quality 为 `(int)(rt_base
 
 ARK7128 的初始化和寄存器访问由 SDK 驱动通过 SDK 注册的 RT-I2C 设备完成。框架不复制寄存器表、不直接操作 HAL I2C，也不经由自身 SCCB 控制 ARK7128。ARK7128 无需 XCLK。
 
-选择 `SENSOR_USING_ARK7128` 后，框架启用 SDK BT.656 接收器和 ARK7128 解码器，并通过 `bt656` 适配器接入 camera runtime。框架的 `CAMERA_ARK7128_VIDEO_FORMAT` 单选菜单提供 `CAMERA_ARK7128_VIDEO_*` 制式选项。构建时在 C/C++ 源文件之前强制包含 `bt656_sdk_config.h`，将框架选择映射为 SDK `ARK7128_VIDEO_*` 宏，覆盖 SDK 菜单保存值。输出为 `PIXFORMAT_YUV422`，字节排列为 UYVY。CVBS NTSC 输出 720×240 单场，PAL 输出 720×288 单场。AHD 720P 输出 1280×720，支持 25/30 fps。图像源能力表按所选制式公开固定尺寸。
+选择 `CAMERA_MODULE_ARK7128_BT656` 后，框架启用 SDK BT.656 接收器和 ARK7128 解码器，并通过 `bt656` 适配器接入 camera runtime。框架的 `CAMERA_ARK7128_VIDEO_FORMAT` 单选菜单提供 `CAMERA_ARK7128_VIDEO_*` 制式选项。构建时在 C/C++ 源文件之前强制包含 `bt656_sdk_config.h`，将框架选择映射为 SDK `ARK7128_VIDEO_*` 宏，覆盖 SDK 菜单保存值。输出为 `PIXFORMAT_YUV422`，字节排列为 UYVY。CVBS NTSC 输出 720×240 单场，PAL 输出 720×288 单场。AHD 720P 输出 1280×720，支持 25/30 fps。图像源能力表按所选制式公开固定尺寸。
 
 SDK 接收器保留内部 DMA 帧池。适配器工作线程调用 SDK `bt656_get` 借出完整帧。连续流直接发布 SDK 帧，开流时调用方传入空缓冲指针，处理完成后调用 `camera_release_stream_frame` 归还帧。单次采集复制到调用方缓冲区，通过 `bt656_release` 归还 SDK 帧后发布完成通知。连续流通过 sequence 标记缓冲区有效期，应用在处理前后调用 `camera_stream_frame_is_valid`。停止与 DCMI/DMA 生命周期由 SDK 接收器 API 管理。单次采集复用公共 runtime 完成通知。
 

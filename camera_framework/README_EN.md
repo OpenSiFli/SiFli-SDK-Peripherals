@@ -32,13 +32,15 @@ camera_framework/
 │   │   ├── {ov2640,gc032a,bf30a2}/      sensor drivers and register tables
 │   │   └── ark7128/                     camera ops bridge for SDK ARK7128
 │   └── bus/
-│       ├── control/sccb.[ch]            control bus (I2C)
+│       ├── control/sccb/                control bus (I2C)
 │       └── data/
 │           ├── data_bus_adapter.[ch]    registry and wrapper API
 │           ├── camera_xclk.[ch]         MCLK (drives only the board's PWM)
 │           ├── camera_xclk_calc.c       MCLK period calculation
-│           ├── dcmi.c                   SDK DCMI: parallel DVP / 2-bit SPI packet mode
-│           └── arducam_fifo*.c          SPI FIFO module backend
+│           ├── dcmi/                    SDK DCMI: parallel DVP / 2-bit SPI packet mode
+│           ├── spi_stream/              Continuous SPI reception
+│           ├── bt656/                   SDK BT.656 receiver bridge
+│           └── arducam_fifo/            SPI FIFO module backend
 ├── software/{isp,jpeg}/    software ISP and JPEG codecs (vendored sources included)
 ├── examples/               runnable examples
 ├── tests/                  static checks and on-target tests
@@ -46,6 +48,11 @@ camera_framework/
 ├── README_EN.md
 └── develop.md              developer handbook (architecture, Kconfig, API, adding a sensor/bus)
 ```
+
+The root `Kconfig` and `SConscript` discover immediate subdirectories under `core/driver/`,
+`core/bus/control/` and `core/bus/data/`. Each module owns its `Kconfig` and `SConscript`.
+Sensors contribute choices via `Kconfig.module`; a new data backend can also provide one
+to pair with an existing sensor. No root list or separate package is required. See `develop.md`, sections 9–10.
 
 ## Architecture
 
@@ -59,7 +66,7 @@ camera_handle            instance state machine, API mutex, stream queue, drop c
 sensor driver + camera_sensor_runtime
     │  bus_adapter_ops_t, sccb.h, camera_xclk.h
     ▼
-data-bus backend (dcmi / arducam_fifo) + control bus (sccb) + MCLK (camera_xclk)
+selected data backend + optional control bus (sccb) + MCLK (camera_xclk)
     │  RT-Thread device API: find "dcmi" / "pwmt2" / "i2c1" / "spiN" by name
     ▼
 SDK / board (bsp_pinmux.c, drv_dcmi.c, drv_pwm, drv_i2c, drv_spi)
@@ -117,10 +124,10 @@ Menu path:
 
 ```text
 Camera drivers (PKG_USING_CAMERA_FRAMEWORK)
-├── Camera selection
-│   ├── Camera model               OV2640 / GC032A / BF30A2 (single choice)
-│   └── <model> interface          only the links that model supports
+├── Camera module                 OV2640 / GC032A / BF30A2 / ARK7128
+├── ARK7128 video input format    CVBS / AHD (ARK7128 only)
 ├── Camera hardware
+│   ├── SPI bus name               CAMERA_SPI_BUS_NAME (FIFO / SPI Stream)
 │   ├── I2C device name            CAMERA_I2C_DEVICE_NAME
 │   ├── Camera XCLK (MCLK) output  CAMERA_XCLK_ENABLE
 │   └── XCLK PWM device name / channel
@@ -137,10 +144,10 @@ Configuration files:
 
 | Path | Purpose |
 |------|---------|
-| `camera_framework/Kconfig` | root switch `PKG_USING_CAMERA_FRAMEWORK`, model/interface choices, `Camera hardware`, derived backend symbols |
+| `camera_framework/Kconfig` | root switch `PKG_USING_CAMERA_FRAMEWORK`, module choice, `Camera hardware`, derived backend symbols |
 | `camera_framework/software/isp/Kconfig` | `Camera software ISP` |
 | `camera_framework/software/jpeg/Kconfig` | `Camera software JPEG` |
-| `customer/boards/<board>/Kconfig.board` | default-only stubs for `choice SENSOR_MODEL` / `choice CAMERA_<MODEL>_INTERFACE`; hardware defaults via `configdefault CAMERA_I2C_DEVICE_NAME` / `CAMERA_XCLK_*` |
+| `customer/boards/<board>/Kconfig.board` | `choice CAMERA_MODULE` default; I2C and XCLK defaults via `configdefault` |
 | `project/Kconfig.proj` | in-repo examples source the framework with `rsource "../../../Kconfig"`; with SF-PKG the component is sourced by `sf-pkgs/Kconfig.conandeps` instead |
 | `project/proj.conf` | project overrides; in the examples, menuconfig saves here |
 | `build_<board>_<core>/.config`, `rtconfig.h` | generated final configuration and macros; do not edit by hand |
@@ -155,45 +162,33 @@ board Kconfig.board configdefault
 
 - The board only supplies defaults; the component choices pick the final model and
   interface.
-- After changing a board default, remove any explicit `CONFIG_SENSOR_USING_*` /
-  `CONFIG_CAMERA_<MODEL>_INTERFACE_*` from `proj.conf` or re-select it in
-  menuconfig, otherwise the old value wins.
+- Replace legacy sensor/interface assignments in `proj.conf` with one module, e.g.
+  `CONFIG_CAMERA_MODULE_GC032A_SERIAL2BIT=y`. Remove that assignment to use the board default.
 - bootloader/ACPU passes do not source the component, so
   `PKG_USING_CAMERA_FRAMEWORK` is undefined, the default-only choice stub is inert
   and every board `configdefault` stays inactive. This avoids `defined without a
   prompt`, `default not contained in the choice` and `active but symbol undefined`
   warnings.
 
-### Sensor and interface defaults
+### Camera module defaults
 
-- `SENSOR_USING_OV2640` / `_GC032A` / `_BF30A2` are members of the single-choice
-  `SENSOR_MODEL`, whose full definition is in the component. The board only reopens
-  the same named choice to set its default:
+Select the wired sensor and transport together under `Camera drivers -> Camera module`.
+The fallback is OV2640 DVP. Replace both old board choices with one default-only stub:
 
-  ```kconfig
-  choice SENSOR_MODEL
-      default SENSOR_USING_OV2640
-  endchoice
-  ```
+```kconfig
+if BSP_USING_CAMERA1 && PKG_USING_CAMERA_FRAMEWORK
+    choice CAMERA_MODULE
+        default CAMERA_MODULE_OV2640_DVP
+    endchoice
+endif
+```
 
-  In a component-less bootloader/ACPU pass this default-only stub has an inactive
-  dependency and the SDK's `check_undefined_configdefaults()` treats it as inert.
-  Do not use `configdefault` on a choice member itself.
-- Each model has its own interface choice. The board only needs one default-only
-  stub for its **default model** (OV2640 here):
+The module selects hidden `SENSOR_USING_*` and `CAMERA_USING_*` symbols.
+Only ArduCam FIFO and BF30A2 use `Camera hardware -> SPI bus name`. A board can set
+`configdefault CAMERA_SPI_BUS_NAME`; a project can override it with e.g. `CONFIG_CAMERA_SPI_BUS_NAME="spi3"`.
+The name defaults to empty. Before capture, supply a registered bus name with circular RX DMA for BF30A2 or RX/TX DMA for ArduCam FIFO. The SDK manages DMA channels.
+GC032A 2-bit Serial uses DCMI packet mode.
 
-  ```kconfig
-  choice CAMERA_OV2640_INTERFACE
-      default CAMERA_OV2640_INTERFACE_DVP
-  endchoice
-  ```
-
-  The component owns the full choice and keeps fallback defaults for other models
-  (OV2640/GC032A → DVP, BF30A2 → SPI1). Add another model's stub only if that
-  model needs a non-default interface.
-- `CAMERA_USING_*` and `CAMERA_*_BACKEND_*` / `CAMERA_SERIAL_SPI_2BIT` are derived
-  symbols selected by the interface choice; do not edit them from a board or a
-  `.conf` fragment.
 - `BSP_USING_CAMERA1` is the board's Camera 1 connector switch and only controls
   whether the SF-PKG dependency is pulled in.
 
@@ -427,7 +422,7 @@ Failed stop/close retains state and buffer references for retry. Buffers are ret
 
 The XCLK menu follows `CAMERA_XCLK_REQUIRED`. Selecting ARK7128 disables MCU XCLK automatically. PWM device and channel settings appear when MCU XCLK is enabled.
 
-Select `SENSOR_USING_ARK7128` on SF32LB57x and choose a framework `CAMERA_ARK7128_VIDEO_*` input mode. The build force-includes `bt656_sdk_config.h` in C/C++ sources to map the framework selection to the SDK `ARK7128_VIDEO_*` macros, taking precedence over the SDK menu selection. The framework enables and calls the SDK BT.656 receiver and ARK7128 decoder APIs. The decoder uses the SDK's registered RT-I2C bus and requires no XCLK. Capture returns packed UYVY through `PIXFORMAT_YUV422`. CVBS delivers 720x240 NTSC or 720x288 PAL fields. AHD delivers 1280x720 at 25 or 30 fps.
+Select `CAMERA_MODULE_ARK7128_BT656` on SF32LB57x and choose a framework `CAMERA_ARK7128_VIDEO_*` input mode. The build force-includes `bt656_sdk_config.h` in C/C++ sources to map the framework selection to the SDK `ARK7128_VIDEO_*` macros, taking precedence over the SDK menu selection. The framework enables and calls the SDK BT.656 receiver and ARK7128 decoder APIs. The decoder uses the SDK's registered RT-I2C bus and requires no XCLK. Capture returns packed UYVY through `PIXFORMAT_YUV422`. CVBS delivers 720x240 NTSC or 720x288 PAL fields. AHD delivers 1280x720 at 25 or 30 fps.
 
 The SDK owns the BT.656/ARK7128 implementation and DCMI interrupt. For continuous streaming, the framework `bus_adapter` publishes borrowed SDK DMA frames as native UYVY through `PIXFORMAT_YUV422`. The caller supplies null stream buffer pointers and returns each consumed frame with `camera_release_stream_frame()`. Single-shot capture copies into the caller buffer. The screen example performs UYVY-to-RGB565 conversion through its example-local EPIC helper when the SDK single-task EPIC driver is available. Applications that need the original stream can consume UYVY directly without RGB conversion.
 
