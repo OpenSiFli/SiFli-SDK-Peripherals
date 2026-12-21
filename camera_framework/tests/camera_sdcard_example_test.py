@@ -11,14 +11,8 @@ def main():
     config = (EXAMPLE / "project/proj.conf").read_text()
     source = (EXAMPLE / "src/main.c").read_text()
 
-    if not any(
-        setting in config
-        for setting in (
-            "CONFIG_SENSOR_USING_GC032A=y",
-            "CONFIG_SENSOR_USING_BF30A2=y",
-        )
-    ):
-        raise AssertionError("missing supported RGB565 sensor config")
+    if "CONFIG_CAMERA_MODULE_OV2640_ARDUCAM_FIFO=y" not in config:
+        raise AssertionError("missing OV2640 ArduCam FIFO module config")
 
     for setting in (
         "CONFIG_CAMERA_SERIAL_SPI2",

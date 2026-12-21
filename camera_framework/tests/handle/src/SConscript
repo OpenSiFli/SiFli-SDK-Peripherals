@@ -12,7 +12,7 @@ group = DefineGroup('Applications',
                     CPPPATH=[
                         cwd,
                         os.path.normpath(os.path.join(cwd, '../../common')),
-                        os.path.join(camera_root, 'camera/handle'),
+                        os.path.join(camera_root, 'core/handle'),
                     ])
 
 Return('group')

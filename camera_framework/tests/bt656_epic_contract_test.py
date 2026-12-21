@@ -17,7 +17,7 @@ WORKER = SOURCE.split("static void bt656_adapter_worker", 1)[1].split("static in
 
 class Bt656EpicContractTest(unittest.TestCase):
     def test_framework_format_overrides_saved_sdk_choice(self):
-        header = ROOT / "core/bus/data/bt656/bt656_sdk_config.h"
+        header = ROOT / "core/driver/ark7128/bt656_sdk_config.h"
         formats = ("CVBS_NTSC", "CVBS_PAL", "AHD_720P_25", "AHD_720P_30")
         with tempfile.TemporaryDirectory() as directory:
             config = Path(directory) / "rtconfig.h"

@@ -18,12 +18,22 @@ static int start(bus_adapter_t *bus, const bus_stream_config_t *config) {
 }
 int main(void) {
     const bus_adapter_ops_t ops = {.start_stream=start};
-    bus_adapter_t bus = {.type=BUS_TYPE_BT656, .ops=&ops};
+    bus_adapter_t bus = {.type=BUS_TYPE_BT656, .ops=&ops, .capabilities=BUS_CAP_BORROWED_FRAMES};
     bus_stream_config_t config = {.buffer_size=1280*720*2,
         .mode=BUS_STREAM_MODE_FRAME, .frame_callback=frame_ready};
     assert(bus_adapter_start_stream(&bus, &config)==BUS_OK);
     assert(starts==1);
-    const bus_type_t external[] = {BUS_TYPE_DVP, BUS_TYPE_SPI, BUS_TYPE_DCMI};
+    if (bus_adapter_register(&bus) != BUS_OK || bus_adapter_current() != &bus)
+        return 21;
+    bus_adapter_t other = {.type=BUS_TYPE_DVP, .ops=&ops};
+    if (bus_adapter_register(&other) != BUS_ERR_INVALID || bus_adapter_current() != &bus)
+        return 22;
+    assert(bus_adapter_register(&bus)==BUS_OK);
+    other.type=BUS_TYPE_BT656;
+    assert(bus_adapter_register(&other)==BUS_ERR_NO_SLOT);
+    assert(bus_adapter_current()==&bus);
+    bus.capabilities=0;
+    const bus_type_t external[] = {BUS_TYPE_GENERIC, BUS_TYPE_DVP, BUS_TYPE_SERIAL_2BIT, BUS_TYPE_ARDUCAM_FIFO, BUS_TYPE_SPI_STREAM};
     for (unsigned i=0; i<sizeof(external)/sizeof(external[0]); i++) {
         bus.type=external[i];
         config.buffers[0]=config.buffers[1]=NULL;
@@ -34,6 +44,7 @@ int main(void) {
         assert(bus_adapter_start_stream(&bus, &config)==BUS_OK);
     }
     bus.type=BUS_TYPE_BT656;
+    bus.capabilities=BUS_CAP_BORROWED_FRAMES;
     config.buffers[0]=config.buffers[1]=NULL;
     config.buffer_size=0;
     assert(bus_adapter_start_stream(&bus, &config)==BUS_ERR_INVALID);
@@ -42,7 +53,7 @@ int main(void) {
     assert(bus_adapter_start_stream(&bus, &config)==BUS_ERR_INVALID);
     assert(bus_adapter_start_stream(NULL, &config)==BUS_ERR_INVALID);
     assert(bus_adapter_start_stream(&bus, NULL)==BUS_ERR_INVALID);
-    assert(starts==4);
+    assert(starts==1 + sizeof(external)/sizeof(external[0]));
     return 0;
 }
 """
@@ -156,6 +167,7 @@ def main():
             test = tmp / (name + ".c")
             test.write_text(source, encoding="utf-8")
             binary = tmp / (name + ".exe")
+            (tmp / "rtconfig.h").write_text("#define CAMERA_BUS_TYPE BUS_TYPE_BT656\n")
             subprocess.run([gcc, "-std=c99", "-Werror", "-I", str(tmp),
                             "-I", str(ROOT / "core/bus/data"),
                             "-I", str(example / "camera"), str(test),

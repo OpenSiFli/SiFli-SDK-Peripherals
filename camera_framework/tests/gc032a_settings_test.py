@@ -65,6 +65,19 @@ def main():
     if "gc032a_update_reg(GC032A_REG_OUTPUT_FORMAT" not in apply_pixformat:
         raise AssertionError("pixel format does not update P0:0x44")
 
+    sensor_open = extract_function(
+        driver_source,
+        "static int gc032a_open(void)\n{",
+        "static int gc032a_close(void)",
+    )
+    power_up = sensor_open.index("camera_sensor_runtime_open(")
+    settle = sensor_open.index("rt_thread_mdelay(20U)")
+    probe = sensor_open.index("gc032a_sensor_init()")
+    if not power_up < settle < probe:
+        raise AssertionError("GC032A must leave power-down and settle before probing")
+    if "camera_sensor_runtime_close(" not in sensor_open[probe:]:
+        raise AssertionError("failed GC032A probe must release the camera runtime")
+
     sensor_init = extract_function(
         driver_source,
         "static int gc032a_sensor_init(void)",
