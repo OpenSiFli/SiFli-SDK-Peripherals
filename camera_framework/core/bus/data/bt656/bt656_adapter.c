@@ -454,6 +454,7 @@ static bus_adapter_t s_adapter =
 {
     .name = "bt656",
     .type = BUS_TYPE_BT656,
+    .capabilities = BUS_CAP_BORROWED_FRAMES,
     .ops = &s_ops,
     .priv = &s_state,
 };

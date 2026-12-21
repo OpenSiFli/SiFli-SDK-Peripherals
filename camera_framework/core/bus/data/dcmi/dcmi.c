@@ -1346,13 +1346,13 @@ static const bus_adapter_ops_t s_dcmi_ops =
 
 static bus_adapter_t s_dcmi_adapter =
 {
-    .name = CAMERA_DATA_BUS_ADAPTER_NAME,
 #if defined(CAMERA_DCMI_SERIAL_2BIT)
-    /* A 2-bit SPI sensor is registered under the generic "spi" bus type so
-     * drivers pick this adapter with their 2-bit SPI configuration. */
-    .type = BUS_TYPE_SPI,
+    .name = "dcmi",
+    .type = BUS_TYPE_SERIAL_2BIT,
 #else
+    .name = "dvp",
     .type = BUS_TYPE_DVP,
+    .capabilities = BUS_CAP_JPEG_CHUNKS,
 #endif
     .ops = &s_dcmi_ops,
     .priv = &s_dcmi,

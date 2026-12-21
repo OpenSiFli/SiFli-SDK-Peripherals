@@ -19,13 +19,13 @@
  *
  * Processing flow:
  * - Backend registers itself once via `bus_adapter_register()`.
- * - Upper layers locate backend by name with `bus_adapter_find()`.
+ * - Upper layers locate backend with `bus_adapter_current()`.
  * - Wrapper APIs (`bus_adapter_*`) check `self` and op pointers.
  * - On valid dispatch, wrappers call into backend implementation directly.
  *
  * Notes:
- * - Registry is static and has a fixed capacity (`BUS_ADAPTER_MAX`).
- * - Duplicate registration by adapter name is treated as success.
+ * - One adapter is active for the configured camera.
+ * - Repeated registration of the same object is treated as success.
  * - Wrappers return unified error codes for invalid/unsupported operations.
  *
  * @version V1.0 2026-5-11
@@ -34,40 +34,29 @@
  *
  ******************************************************************************/
 #include "data_bus_adapter.h"
-#include <string.h>
+#include <rtconfig.h>
 
-#define BUS_ADAPTER_MAX 4
-static bus_adapter_t *g_adapters[BUS_ADAPTER_MAX];
-static int g_adapter_count = 0;
+/* Only the selected backend supplies the expected type to this group. */
+#ifndef CAMERA_BUS_TYPE
+#error "Missing camera data interface"
+#endif
 
-/** @brief Register adapter in static registry (idempotent by name). */
+static bus_adapter_t *s_adapter;
+
 int bus_adapter_register(bus_adapter_t *adapter)
 {
-    if (!adapter || !adapter->name || !adapter->ops)
+    if (!adapter || !adapter->ops || adapter->type == BUS_TYPE_INVALID ||
+        adapter->type != CAMERA_BUS_TYPE)
         return BUS_ERR_INVALID;
-
-    if (g_adapter_count >= BUS_ADAPTER_MAX)
+    if (s_adapter && s_adapter != adapter)
         return BUS_ERR_NO_SLOT;
-
-    for (int i = 0; i < g_adapter_count; i++) {
-        if (strcmp(g_adapters[i]->name, adapter->name) == 0)
-            return BUS_OK;
-    }
-
-    g_adapters[g_adapter_count++] = adapter;
+    s_adapter = adapter;
     return BUS_OK;
 }
 
-/** @brief Find adapter by name. */
-bus_adapter_t *bus_adapter_find(const char *name)
+bus_adapter_t *bus_adapter_current(void)
 {
-    if (!name)
-        return NULL;
-    for (int i = 0; i < g_adapter_count; i++) {
-        if (strcmp(g_adapters[i]->name, name) == 0)
-            return g_adapters[i];
-    }
-    return NULL;
+    return s_adapter;
 }
 
 /** @brief Check adapter and ops table pointer. */
@@ -217,12 +206,12 @@ int bus_adapter_set_mode(bus_adapter_t *self, bus_capture_mode_t mode)
 int bus_adapter_start_stream(bus_adapter_t *self, const bus_stream_config_t *config)
 {
     if (bus_adapter_check(self) != BUS_OK || config == NULL ||
-        (self->type != BUS_TYPE_BT656 && config->buffers[0] == NULL) ||
+        (!bus_adapter_has_capability(self, BUS_CAP_BORROWED_FRAMES) && config->buffers[0] == NULL) ||
         config->buffer_size == 0 || config->frame_callback == NULL ||
         (config->mode != BUS_STREAM_MODE_FRAME &&
          config->mode != BUS_STREAM_MODE_HALF_FRAME) ||
         (config->mode == BUS_STREAM_MODE_FRAME && config->buffers[1] == NULL &&
-         self->type != BUS_TYPE_BT656) ||
+         !bus_adapter_has_capability(self, BUS_CAP_BORROWED_FRAMES)) ||
         (config->mode == BUS_STREAM_MODE_HALF_FRAME && config->buffers[1] != NULL))
         return BUS_ERR_INVALID;
     if (!self->ops->start_stream)

@@ -26,19 +26,16 @@ rt_err_t sccb_init(const sccb_config_t *config)
 {
     rt_err_t ret;
 
-    if (config == RT_NULL || config->bus_name == RT_NULL)
+    if (config == RT_NULL)
     {
         LOG_E("SCCB: invalid configuration");
         return -RT_EINVAL;
     }
 
-    /* The pads belong to the board and are already muxed by bsp_pinmux.c. */
-    LOG_I("SCCB: using %s, pads muxed by the board", config->bus_name);
-
-    i2c_bus = rt_i2c_bus_device_find(config->bus_name);
+    i2c_bus = rt_i2c_bus_device_find(CAMERA_I2C_DEVICE_NAME);
     if (i2c_bus == RT_NULL)
     {
-        LOG_E("SCCB: I2C bus %s not found!", config->bus_name);
+        LOG_E("SCCB: camera I2C bus not found");
         return -RT_ERROR;
     }
     ret = rt_device_open((rt_device_t)i2c_bus, RT_DEVICE_OFLAG_RDWR);

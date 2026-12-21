@@ -34,8 +34,6 @@ static const camera_capture_config_t s_default =
 };
 static const camera_sensor_runtime_config_t s_config =
 {
-    .adapter_name = CAMERA_DATA_BUS_ADAPTER_NAME,
-    .adapter_type = BUS_TYPE_BT656,
     .frame_timeout_ms = 1500U,
     .default_config = &s_default,
 };

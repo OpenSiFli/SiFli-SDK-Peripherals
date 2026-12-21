@@ -120,8 +120,7 @@ static void camera_sensor_frame_ready(void *buffer, uint32_t length, void *user)
         camera_stream_frame_t frame = {0};
 
         if (runtime->pixformat == PIXFORMAT_JPEG &&
-            runtime->data_bus != RT_NULL &&
-            runtime->data_bus->type == BUS_TYPE_DVP)
+            bus_adapter_has_capability(runtime->data_bus, BUS_CAP_JPEG_CHUNKS))
         {
             frame.buffer = buffer;
             frame.buffer_size = stream->buffer_size;
@@ -250,7 +249,7 @@ static void camera_sensor_native_frame_ready(void *context,
 
     if (frame.error == RT_EOK &&
         ((frame.buffer_index == UINT8_MAX &&
-          runtime->data_bus->type != BUS_TYPE_BT656) || frame.frame_size == 0 ||
+          !bus_adapter_has_capability(runtime->data_bus, BUS_CAP_BORROWED_FRAMES)) || frame.frame_size == 0 ||
          frame.frame_size > frame.buffer_size))
     {
         return;
@@ -264,7 +263,7 @@ int camera_sensor_runtime_open(camera_sensor_runtime_t *runtime,
     bus_adapter_config_t bus_config;
     int ret;
 
-    if (runtime == RT_NULL || config == RT_NULL || config->adapter_name == RT_NULL ||
+    if (runtime == RT_NULL || config == RT_NULL ||
         config->default_config == RT_NULL)
     {
         return -RT_EINVAL;
@@ -296,8 +295,8 @@ int camera_sensor_runtime_open(camera_sensor_runtime_t *runtime,
         return ret;
     }
 
-    runtime->data_bus = bus_adapter_find(config->adapter_name);
-    if (runtime->data_bus == RT_NULL || runtime->data_bus->type != config->adapter_type)
+    runtime->data_bus = bus_adapter_current();
+    if (runtime->data_bus == RT_NULL)
     {
         rt_sem_detach(&runtime->frame_sem);
         runtime->data_bus = RT_NULL;
@@ -598,13 +597,13 @@ int camera_sensor_runtime_start_stream(camera_sensor_runtime_t *runtime,
 
     if (runtime == RT_NULL || !runtime->is_open || args == RT_NULL ||
         (args->buffers[0] == RT_NULL &&
-         (runtime->data_bus == RT_NULL || runtime->data_bus->type != BUS_TYPE_BT656)) ||
+         !bus_adapter_has_capability(runtime->data_bus, BUS_CAP_BORROWED_FRAMES)) ||
         args->buffer_size == 0 || args->buffer_size > UINT32_MAX ||
         args->frame_callback == RT_NULL ||
         (args->mode != CAMERA_STREAM_MODE_FRAME &&
          args->mode != CAMERA_STREAM_MODE_HALF_FRAME) ||
         (args->mode == CAMERA_STREAM_MODE_FRAME && args->buffers[1] == RT_NULL &&
-         (runtime->data_bus == RT_NULL || runtime->data_bus->type != BUS_TYPE_BT656)) ||
+         !bus_adapter_has_capability(runtime->data_bus, BUS_CAP_BORROWED_FRAMES)) ||
         (args->mode == CAMERA_STREAM_MODE_HALF_FRAME && args->buffers[1] != RT_NULL))
     {
         return -RT_EINVAL;
@@ -725,7 +724,7 @@ rt_bool_t camera_sensor_runtime_stream_frame_is_valid(
            frame->event_type == CAMERA_STREAM_EVENT_HALF_SECOND))) &&
         frame->buffer != RT_NULL &&
         (runtime->data_bus != RT_NULL &&
-         ((runtime->data_bus->type == BUS_TYPE_BT656 && frame->buffer_index == UINT8_MAX) ||
+         ((bus_adapter_has_capability(runtime->data_bus, BUS_CAP_BORROWED_FRAMES) && frame->buffer_index == UINT8_MAX) ||
          (frame->buffer_index < 2 &&
           frame->buffer == runtime->stream.buffers[frame->buffer_index]))) &&
         frame->buffer_size == runtime->stream.buffer_size &&
@@ -750,8 +749,8 @@ int camera_sensor_runtime_release_stream_frame(camera_sensor_runtime_t *runtime,
                                               const camera_stream_frame_t *frame)
 {
     bus_stream_frame_t bus_frame = {0};
-    if (runtime == RT_NULL || frame == RT_NULL || runtime->data_bus == RT_NULL ||
-        runtime->data_bus->type != BUS_TYPE_BT656 ||
+    if (runtime == RT_NULL || frame == RT_NULL ||
+        !bus_adapter_has_capability(runtime->data_bus, BUS_CAP_BORROWED_FRAMES) ||
         frame->event_type != CAMERA_STREAM_EVENT_FRAME || frame->buffer == RT_NULL)
         return -RT_EINVAL;
     bus_frame.buffer = frame->buffer;

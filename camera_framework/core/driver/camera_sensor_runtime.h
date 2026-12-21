@@ -26,8 +26,6 @@ typedef struct
 
 typedef struct
 {
-    const char *adapter_name;
-    bus_type_t adapter_type;
     uint32_t frame_timeout_ms;
     const camera_capture_config_t *default_config;
     /* Sensor-owned serial packet format; NULL for parallel/JPEG buses. */

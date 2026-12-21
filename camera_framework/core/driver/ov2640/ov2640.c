@@ -108,17 +108,10 @@ typedef struct {
 
 static const sensor_hw_config_t g_hw_config = {
     .sccb = {
-        .bus_name               = SCCB_I2C_BUS_NAME,
         .timeout_ms             = OV2640_SCCB_TIMEOUT_MS,
         .max_hz                 = OV2640_SCCB_MAX_HZ,
     },
     .runtime = {
-        .adapter_name = CAMERA_DATA_BUS_ADAPTER_NAME,
-#if defined(CAMERA_USING_ARDUCAM_FIFO)
-        .adapter_type = BUS_TYPE_SPI,
-#else
-        .adapter_type = BUS_TYPE_DVP,
-#endif
         .frame_timeout_ms = OV2640_FRAME_TIMEOUT_MS,
         .default_config = &g_default_config,
     },

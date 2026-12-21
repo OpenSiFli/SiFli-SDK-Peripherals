@@ -13,7 +13,6 @@
 #include "bf0_hal.h"
 #include "camera_xclk.h"
 #include "drv_io.h"
-#include "drv_spi.h"
 #include "rtdevice.h"
 #include "rthw.h"
 #include "sccb.h"
@@ -23,25 +22,9 @@
 #define DBG_LVL DBG_LOG
 #include <rtdbg.h>
 
-/* The SPI pads and the reset pad are board facts: bsp_pinmux.c muxes them, and
- * the board names the pin this driver toggles (CAMERA_BF30A2_RESET_PIN). Which
- * SPI instance the module streams on is picked in the Data bus menu
- * (CAMERA_BF30A2_SPI_BUS1/2 -> CAMERA_BF30A2_SPI_BUS_NAME); the device label,
- * DMA sizing and frame wait are driver constants. */
-#if !defined(CAMERA_BF30A2_SPI_BUS_NAME)
-#error "the BF30A2 SPI bus choice is missing (CAMERA_BF30A2_SPI_BUS_NAME)"
-#endif
-#if !defined(CAMERA_BF30A2_RESET_PIN)
-#error "board must name the BF30A2 reset pin"
-#endif
+#include "data_bus_adapter.h"
 
-#define BF30A2_SPI_BUS_NAME       CAMERA_BF30A2_SPI_BUS_NAME
-#define BF30A2_SPI_DEVICE_NAME    "bf30a2"
-#define BF30A2_RESET_PIN          CAMERA_BF30A2_RESET_PIN
-#define BF30A2_PIN_DEVICE_NAME    "pin"
-#define BF30A2_DMA_BUFFER_SIZE    8192U
 #define BF30A2_LINE_BYTES         (BF30A2_WIDTH * 2U)
-#define BF30A2_CAPTURE_EVENT      0x01U
 #define BF30A2_FRAME_TIMEOUT_MS   1000U
 
 /* BF30A2 has no oscillator: the missing-MCLK case is a build error raised by
@@ -69,16 +52,13 @@ typedef enum
 
 typedef struct
 {
-    struct rt_spi_device *spi_dev;
-    SPI_HandleTypeDef *hspi;
-    struct rt_i2c_bus_device *i2c_bus;
-    rt_device_t gpio_dev;
-    rt_event_t event;
+    bus_adapter_t *adapter;
+    rt_bool_t powered;
+    rt_bool_t control_open;
     struct rt_semaphore frame_sem;
     rt_mutex_t lock;
     rt_thread_t thread;
-    uint8_t *dma_buf;
-    uint32_t dma_size;
+    struct rt_semaphore exited;
     uint8_t line_yuv[BF30A2_LINE_BYTES];
     bf30a2_parse_state_t state;
     uint8_t ff_count;
@@ -97,8 +77,7 @@ typedef struct
     rt_bool_t initialized;
     rt_bool_t open;
     rt_bool_t running;
-    rt_bool_t stop_request;
-    rt_bool_t async_mode;
+    volatile rt_bool_t stop_request;
     camera_capture_done_callback_t async_callback;
     void *async_context;
     camera_stream_frame_callback_t stream_callback;
@@ -158,7 +137,6 @@ static int bf30a2_capture_async(void *buffer,
                                 void *context);
 static int bf30a2_start_stream(const camera_stream_start_args_t *args);
 static int bf30a2_stop_stream(void);
-static void stop_dma(void);
 
 const camera_device_ops_t bf30a2_ops =
 {
@@ -240,9 +218,6 @@ static void frame_start(bf30a2_device_t *dev)
 
 static void frame_complete(bf30a2_device_t *dev)
 {
-    camera_capture_done_callback_t async_callback;
-    void *async_context;
-
     if (!dev->in_frame || dev->lines_received < (BF30A2_HEIGHT * 8U / 10U))
     {
         dev->in_frame = RT_FALSE;
@@ -271,16 +246,6 @@ static void frame_complete(bf30a2_device_t *dev)
         return;
     }
 
-    async_callback = dev->async_callback;
-    async_context = dev->async_context;
-    dev->async_callback = RT_NULL;
-    dev->async_context = RT_NULL;
-    dev->async_mode = RT_FALSE;
-    if (async_callback != RT_NULL)
-    {
-        async_callback(async_context, CAMERA_OK, BF30A2_FRAME_SIZE);
-    }
-    rt_sem_release(&dev->frame_sem);
     dev->in_frame = RT_FALSE;
 }
 
@@ -412,117 +377,41 @@ static void parse_byte(bf30a2_device_t *dev, uint8_t value)
     }
 }
 
-static uint32_t dma_position(const bf30a2_device_t *dev)
-{
-    uint32_t remaining;
-
-    if (dev->hspi == RT_NULL || dev->hspi->hdmarx == RT_NULL)
-    {
-        return 0U;
-    }
-    remaining = dev->hspi->hdmarx->Instance->CNDTR;
-    if (remaining > dev->dma_size)
-    {
-        return 0U;
-    }
-    return dev->dma_size - remaining;
-}
-
 static void capture_thread(void *arg)
 {
-    bf30a2_device_t *dev = (bf30a2_device_t *)arg;
-    uint32_t last_pos = dma_position(dev);
-
+    bf30a2_device_t *dev = arg;
     while (!dev->stop_request)
     {
-        rt_uint32_t event;
-        uint32_t pos;
-
-        rt_event_recv(dev->event,
-                      BF30A2_CAPTURE_EVENT,
-                      RT_EVENT_FLAG_OR | RT_EVENT_FLAG_CLEAR,
-                      50,
-                      &event);
-        pos = dma_position(dev);
-        if (last_pos != pos)
+        const uint8_t *data;
+        uint32_t length;
+        if (bus_adapter_read_span(dev->adapter, &data, &length) != BUS_OK)
+            break;
+        for (uint32_t i = 0; i < length && !dev->stop_request; ++i)
         {
-            /* The circular DMA rewrites this ring in place, so the span that
-             * arrived since the previous pass has to leave the cache before it
-             * is parsed. One range per pass: invalidating per byte degenerates
-             * into a whole 32-byte line plus a DSB/ISB for every byte. */
-            if (pos > last_pos)
+            parse_byte(dev, data[i]);
+            if (dev->frame_ready && !dev->stream_callback)
             {
-                mpu_dcache_invalidate(dev->dma_buf + last_pos, pos - last_pos);
+                dev->stop_request = RT_TRUE;
+                break;
             }
-            else
-            {
-                mpu_dcache_invalidate(dev->dma_buf + last_pos,
-                                      dev->dma_size - last_pos);
-                if (pos != 0U)
-                {
-                    mpu_dcache_invalidate(dev->dma_buf, pos);
-                }
-            }
-        }
-        while (last_pos != pos && !dev->stop_request)
-        {
-            parse_byte(dev, dev->dma_buf[last_pos]);
-            last_pos++;
-            if (last_pos >= dev->dma_size)
-            {
-                last_pos = 0;
-            }
-        }
-        if (dev->frame_ready && dev->stream_callback == RT_NULL)
-        {
-            dev->stop_request = RT_TRUE;
         }
     }
-    if (dev->frame_ready && dev->stream_callback == RT_NULL)
+    bus_adapter_stop(dev->adapter);
+    camera_capture_done_callback_t done = dev->async_callback;
+    void *context = dev->async_context;
+    rt_bool_t ready = dev->frame_ready;
+    dev->async_callback = RT_NULL;
+    dev->async_context = RT_NULL;
+    if (dev->stream_callback)
     {
-        stop_dma();
-        dev->running = RT_FALSE;
+        dev->stream_callback = RT_NULL;
+        dev->stream_context = RT_NULL;
     }
-    dev->thread = RT_NULL;
-}
-
-static rt_err_t rx_indicate(rt_device_t device, rt_size_t offset)
-{
-    (void)offset;
-    if (device == (rt_device_t)s_device.spi_dev && s_device.event != RT_NULL)
-    {
-        rt_event_send(s_device.event, BF30A2_CAPTURE_EVENT);
-    }
-    return RT_EOK;
-}
-
-static int i2c_write_reg(uint8_t reg, uint8_t value)
-{
-    struct rt_i2c_msg msg;
-    uint8_t buffer[2] = {reg, value};
-
-    msg.addr = BF30A2_ADDR;
-    msg.flags = RT_I2C_WR;
-    msg.buf = buffer;
-    msg.len = sizeof(buffer);
-    return rt_i2c_transfer(s_device.i2c_bus, &msg, 1) == 1 ?
-           RT_EOK : -RT_ERROR;
-}
-
-static int i2c_read_reg(uint8_t reg, uint8_t *value)
-{
-    struct rt_i2c_msg msgs[2];
-
-    msgs[0].addr = BF30A2_ADDR;
-    msgs[0].flags = RT_I2C_WR;
-    msgs[0].buf = &reg;
-    msgs[0].len = 1;
-    msgs[1].addr = BF30A2_ADDR;
-    msgs[1].flags = RT_I2C_RD;
-    msgs[1].buf = value;
-    msgs[1].len = 1;
-    return rt_i2c_transfer(s_device.i2c_bus, msgs, 2) == 2 ?
-           RT_EOK : -RT_ERROR;
+    else if (!done)
+        rt_sem_release(&dev->frame_sem);
+    rt_sem_release(&dev->exited);
+    if (done)
+        done(context, ready ? CAMERA_OK : CAMERA_ERROR, ready ? BF30A2_FRAME_SIZE : 0);
 }
 
 static int sensor_check_id(void)
@@ -531,10 +420,10 @@ static int sensor_check_id(void)
     uint8_t low;
     int ret;
 
-    ret = i2c_read_reg(0xfc, &high);
+    ret = sccb_read_checked(BF30A2_ADDR, 0xfc, &high);
     if (ret == RT_EOK)
     {
-        ret = i2c_read_reg(0xfd, &low);
+        ret = sccb_read_checked(BF30A2_ADDR, 0xfd, &low);
     }
     if (ret != RT_EOK)
     {
@@ -564,7 +453,7 @@ static int sensor_load_regs(void)
             rt_thread_mdelay(bf30a2_default_regs[i].value);
             continue;
         }
-        ret = i2c_write_reg((uint8_t)bf30a2_default_regs[i].reg,
+        ret = sccb_write(BF30A2_ADDR, (uint8_t)bf30a2_default_regs[i].reg,
                             bf30a2_default_regs[i].value);
         if (ret != RT_EOK)
         {
@@ -576,9 +465,9 @@ static int sensor_load_regs(void)
         }
     }
 
-    if (i2c_read_reg(0xcf, &pda) == RT_EOK && (pda & 0x01U) != 0U)
+    if (sccb_read_checked(BF30A2_ADDR, 0xcf, &pda) == RT_EOK && (pda & 0x01U) != 0U)
     {
-        ret = i2c_write_reg(0xcf, 0xb0);
+        ret = sccb_write(BF30A2_ADDR, 0xcf, 0xb0);
         rt_thread_mdelay(10);
     }
     return ret;
@@ -595,115 +484,6 @@ static void xclk_stop(void)
     camera_xclk_stop();
 }
 
-static int power_on(void)
-{
-    struct rt_device_pin_mode mode;
-    struct rt_device_pin_status status;
-
-    s_device.gpio_dev = rt_device_find(BF30A2_PIN_DEVICE_NAME);
-    if (s_device.gpio_dev == RT_NULL)
-    {
-        return -RT_ERROR;
-    }
-    rt_device_open(s_device.gpio_dev, RT_DEVICE_OFLAG_RDWR);
-    mode.pin = BF30A2_RESET_PIN;
-    mode.mode = PIN_MODE_OUTPUT;
-    rt_device_control(s_device.gpio_dev, 0, &mode);
-    status.pin = BF30A2_RESET_PIN;
-    status.status = 1;
-    rt_device_write(s_device.gpio_dev, 0, &status, sizeof(status));
-    rt_thread_mdelay(1);
-    status.status = 0;
-    rt_device_write(s_device.gpio_dev, 0, &status, sizeof(status));
-    rt_thread_mdelay(10);
-    return RT_EOK;
-}
-
-static int i2c_init(void)
-{
-    struct rt_i2c_configuration config =
-    {
-        .mode = 0,
-        .addr = 0,
-        .timeout = 1000,
-        .max_hz = 100000,
-    };
-
-    /* The camera I2C pads belong to the board and are muxed by bsp_pinmux.c. */
-    s_device.i2c_bus = rt_i2c_bus_device_find(SCCB_I2C_BUS_NAME);
-    if (s_device.i2c_bus == RT_NULL)
-    {
-        return -RT_ERROR;
-    }
-    if (rt_device_open((rt_device_t)s_device.i2c_bus,
-                       RT_DEVICE_FLAG_RDWR) != RT_EOK)
-    {
-        return -RT_ERROR;
-    }
-    rt_i2c_configure(s_device.i2c_bus, &config);
-    return RT_EOK;
-}
-
-static int spi_init(void)
-{
-    struct rt_spi_configuration config;
-    struct rt_spi_dma_circular_config circular;
-    struct sifli_spi *driver;
-    rt_err_t ret;
-
-    /* The SPI pads are muxed by the board's bsp_pinmux.c. */
-    if (rt_device_find(BF30A2_SPI_DEVICE_NAME) == RT_NULL)
-    {
-        ret = rt_hw_spi_device_attach(BF30A2_SPI_BUS_NAME,
-                                      BF30A2_SPI_DEVICE_NAME);
-        if (ret != RT_EOK)
-        {
-            return ret;
-        }
-    }
-    s_device.spi_dev = (struct rt_spi_device *)
-        rt_device_find(BF30A2_SPI_DEVICE_NAME);
-    if (s_device.spi_dev == RT_NULL)
-    {
-        return -RT_ERROR;
-    }
-
-    ret = rt_device_open((rt_device_t)s_device.spi_dev,
-                         RT_DEVICE_FLAG_RDONLY | RT_DEVICE_FLAG_DMA_RX);
-    if (ret != RT_EOK)
-    {
-        return ret;
-    }
-
-    rt_memset(&config, 0, sizeof(config));
-    config.data_width = 8;
-    config.max_hz = 24000000;
-    config.frameMode = RT_SPI_MOTO;
-    config.mode = RT_SPI_MODE_0 | RT_SPI_MSB | RT_SPI_SLAVE | RT_SPI_3WIRE;
-    ret = rt_spi_configure(s_device.spi_dev, &config);
-    if (ret != RT_EOK)
-    {
-        return ret;
-    }
-
-    rt_device_set_rx_indicate((rt_device_t)s_device.spi_dev, rx_indicate);
-    rt_memset(&circular, 0, sizeof(circular));
-    circular.enable = 1U;
-    circular.direction = RT_SPI_DMA_CIRCULAR_DIR_RX;
-    ret = rt_device_control((rt_device_t)s_device.spi_dev,
-                            RT_SPI_CTRL_CONFIG_DMA_CIRCULAR,
-                            &circular);
-    if (ret != RT_EOK)
-    {
-        rt_device_set_rx_indicate((rt_device_t)s_device.spi_dev, RT_NULL);
-        return ret;
-    }
-
-    driver = rt_container_of(s_device.spi_dev->bus, struct sifli_spi, spi_bus);
-    s_device.hspi = &driver->handle;
-    return RT_EOK;
-}
-
 static int allocate_runtime(void)
 {
     int ret;
@@ -712,82 +492,52 @@ static int allocate_runtime(void)
     {
         return RT_EOK;
     }
-    s_device.dma_size = BF30A2_DMA_BUFFER_SIZE;
-    if (s_device.dma_size < 1024U || (s_device.dma_size & 1U) != 0U)
-    {
-        return -RT_EINVAL;
-    }
-    s_device.dma_buf = rt_malloc_align(s_device.dma_size, 32);
-    if (s_device.dma_buf == RT_NULL)
-    {
-        return -RT_ENOMEM;
-    }
-    s_device.event = rt_event_create("bf30a2", RT_IPC_FLAG_FIFO);
-    if (s_device.event == RT_NULL)
-    {
-        rt_free_align(s_device.dma_buf);
-        s_device.dma_buf = RT_NULL;
-        return -RT_ENOMEM;
-    }
     ret = rt_sem_init(&s_device.frame_sem, "bf30_frm", 0, RT_IPC_FLAG_FIFO);
     if (ret != RT_EOK)
+        return ret;
+    ret = rt_sem_init(&s_device.exited, "bf_exit", 0, RT_IPC_FLAG_FIFO);
+    if (ret != RT_EOK)
     {
-        rt_event_delete(s_device.event);
-        rt_free_align(s_device.dma_buf);
-        s_device.event = RT_NULL;
-        s_device.dma_buf = RT_NULL;
+        rt_sem_detach(&s_device.frame_sem);
         return ret;
     }
     s_device.lock = rt_mutex_create("bf30a2", RT_IPC_FLAG_PRIO);
     if (s_device.lock == RT_NULL)
     {
         rt_sem_detach(&s_device.frame_sem);
-        rt_event_delete(s_device.event);
-        rt_free_align(s_device.dma_buf);
-        s_device.event = RT_NULL;
-        s_device.dma_buf = RT_NULL;
+        rt_sem_detach(&s_device.exited);
         return -RT_ENOMEM;
     }
     s_device.initialized = RT_TRUE;
     return RT_EOK;
 }
 
-static int start_dma(void)
+/* Serialize capture ownership under lock. An async callback may rearm. */
+static rt_bool_t capture_busy(void)
 {
-    rt_size_t transferred;
-
-    rt_memset(s_device.dma_buf, 0, s_device.dma_size);
-    transferred = rt_spi_transfer(s_device.spi_dev,
-                                  RT_NULL,
-                                  s_device.dma_buf,
-                                  s_device.dma_size);
-    return transferred == s_device.dma_size ? RT_EOK : -RT_ERROR;
-}
-
-static void stop_dma(void)
-{
-    if (s_device.spi_dev != RT_NULL)
+    if (s_device.running && rt_sem_take(&s_device.exited, 0) == RT_EOK)
     {
-        rt_device_control((rt_device_t)s_device.spi_dev,
-                          RT_SPI_CTRL_STOP_DMA_CIRCULAR,
-                          RT_NULL);
+        s_device.running = RT_FALSE;
+        s_device.thread = RT_NULL;
     }
+    return s_device.running;
 }
 
 static int start_capture_locked(uint8_t *buffer, rt_size_t size)
 {
-    if (!s_device.open || s_device.running ||
+    if (!s_device.open || capture_busy() ||
         buffer == RT_NULL || size < BF30A2_FRAME_SIZE)
     {
         return -RT_EINVAL;
     }
 
+    rt_sem_control(&s_device.frame_sem, RT_IPC_CMD_RESET, RT_NULL);
     parse_reset(&s_device);
     s_device.frame_buffer = buffer;
     s_device.frame_capacity = size;
     s_device.stop_request = RT_FALSE;
     s_device.running = RT_TRUE;
-    if (start_dma() != RT_EOK)
+    if (bus_adapter_start(s_device.adapter) != BUS_OK)
     {
         s_device.running = RT_FALSE;
         return -RT_ERROR;
@@ -800,11 +550,18 @@ static int start_capture_locked(uint8_t *buffer, rt_size_t size)
                                       10);
     if (s_device.thread == RT_NULL)
     {
-        stop_dma();
+        bus_adapter_stop(s_device.adapter);
         s_device.running = RT_FALSE;
         return -RT_ENOMEM;
     }
-    rt_thread_startup(s_device.thread);
+    if (rt_thread_startup(s_device.thread) != RT_EOK)
+    {
+        rt_thread_delete(s_device.thread);
+        s_device.thread = RT_NULL;
+        bus_adapter_stop(s_device.adapter);
+        s_device.running = RT_FALSE;
+        return -RT_ERROR;
+    }
     return RT_EOK;
 }
 
@@ -815,12 +572,7 @@ static void stop_capture_locked(void)
         return;
     }
     s_device.stop_request = RT_TRUE;
-    if (s_device.event != RT_NULL)
-    {
-        rt_event_send(s_device.event, BF30A2_CAPTURE_EVENT);
-    }
-    rt_thread_mdelay(50);
-    stop_dma();
+    rt_sem_take(&s_device.exited, RT_WAITING_FOREVER);
     s_device.running = RT_FALSE;
     s_device.thread = RT_NULL;
 }
@@ -842,11 +594,15 @@ static int bf30a2_open(void)
     ret = xclk_start();
     if (ret == RT_EOK)
     {
-        ret = power_on();
-    }
-    if (ret == RT_EOK)
-    {
-        ret = i2c_init();
+        /* Stabilize XCLK before the board releases PDN. */
+        rt_thread_mdelay(10);
+        BSP_CAMERA_PowerDown();
+        rt_thread_mdelay(30);
+        BSP_CAMERA_PowerUp();
+        s_device.powered = RT_TRUE;
+        const sccb_config_t config = {.timeout_ms = 1000, .max_hz = 100000};
+        ret = sccb_init(&config);
+        s_device.control_open = (ret == RT_EOK);
     }
     if (ret == RT_EOK)
     {
@@ -858,7 +614,11 @@ static int bf30a2_open(void)
     }
     if (ret == RT_EOK)
     {
-        ret = spi_init();
+        bus_adapter_t *adapter = bus_adapter_current();
+        if (!adapter || bus_adapter_init(adapter) != BUS_OK)
+            ret = -RT_ERROR;
+        else
+            s_device.adapter = adapter;
     }
     if (ret != RT_EOK)
     {
@@ -872,23 +632,29 @@ static int bf30a2_open(void)
 
 static int bf30a2_close(void)
 {
+    if (s_device.running && s_device.thread == rt_thread_self())
+        return -RT_EBUSY;
     if (s_device.lock != RT_NULL)
     {
         rt_mutex_take(s_device.lock, RT_WAITING_FOREVER);
         stop_capture_locked();
         rt_mutex_release(s_device.lock);
     }
-    if (s_device.spi_dev != RT_NULL)
+    if (s_device.adapter)
     {
-        rt_device_set_rx_indicate((rt_device_t)s_device.spi_dev, RT_NULL);
-        rt_device_close((rt_device_t)s_device.spi_dev);
-        s_device.spi_dev = RT_NULL;
-        s_device.hspi = RT_NULL;
+        if (bus_adapter_deinit(s_device.adapter) != BUS_OK)
+            return -RT_ERROR;
+        s_device.adapter = RT_NULL;
     }
-    if (s_device.i2c_bus != RT_NULL)
+    if (s_device.control_open)
     {
-        rt_device_close((rt_device_t)s_device.i2c_bus);
-        s_device.i2c_bus = RT_NULL;
+        sccb_deinit();
+        s_device.control_open = RT_FALSE;
+    }
+    if (s_device.powered)
+    {
+        BSP_CAMERA_PowerDown();
+        s_device.powered = RT_FALSE;
     }
     xclk_stop();
     s_device.open = RT_FALSE;
@@ -942,15 +708,18 @@ static int bf30a2_capture_async(void *buffer,
         return -RT_EINVAL;
     }
     rt_mutex_take(s_device.lock, RT_WAITING_FOREVER);
+    if (capture_busy())
+    {
+        rt_mutex_release(s_device.lock);
+        return -RT_EBUSY;
+    }
     s_device.async_callback = callback;
     s_device.async_context = context;
-    s_device.async_mode = RT_TRUE;
     ret = start_capture_locked((uint8_t *)buffer, buffer_size);
     if (ret != RT_EOK)
     {
         s_device.async_callback = RT_NULL;
         s_device.async_context = RT_NULL;
-        s_device.async_mode = RT_FALSE;
     }
     rt_mutex_release(s_device.lock);
     return ret;
@@ -960,7 +729,7 @@ static int bf30a2_start_stream(const camera_stream_start_args_t *args)
 {
     int ret;
 
-    if (args == RT_NULL || args->mode != CAMERA_STREAM_MODE_FRAME ||
+    if (args == RT_NULL || !args->frame_callback || args->mode != CAMERA_STREAM_MODE_FRAME ||
         args->buffers[0] == RT_NULL ||
         args->buffers[1] == RT_NULL || args->buffer_size < BF30A2_FRAME_SIZE ||
         s_device.lock == RT_NULL)
@@ -968,6 +737,11 @@ static int bf30a2_start_stream(const camera_stream_start_args_t *args)
         return -RT_EINVAL;
     }
     rt_mutex_take(s_device.lock, RT_WAITING_FOREVER);
+    if (capture_busy())
+    {
+        rt_mutex_release(s_device.lock);
+        return -RT_EBUSY;
+    }
     s_device.stream_buffers[0] = (uint8_t *)args->buffers[0];
     s_device.stream_buffers[1] = (uint8_t *)args->buffers[1];
     s_device.stream_buffer_size = args->buffer_size;
@@ -975,12 +749,22 @@ static int bf30a2_start_stream(const camera_stream_start_args_t *args)
     s_device.stream_callback = args->frame_callback;
     s_device.stream_context = args->callback_context;
     ret = start_capture_locked(s_device.stream_buffers[0], args->buffer_size);
+    if (ret != RT_EOK)
+    {
+        s_device.stream_callback = RT_NULL;
+        s_device.stream_context = RT_NULL;
+    }
     rt_mutex_release(s_device.lock);
     return ret;
 }
 
 static int bf30a2_stop_stream(void)
 {
+    if (s_device.running && s_device.thread == rt_thread_self())
+    {
+        s_device.stop_request = RT_TRUE;
+        return RT_EOK;
+    }
     if (s_device.lock == RT_NULL)
     {
         return RT_EOK;
