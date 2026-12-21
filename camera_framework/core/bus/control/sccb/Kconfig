@@ -1,0 +1,8 @@
+config CAMERA_USING_SCCB
+    bool
+
+config CAMERA_I2C_DEVICE_NAME
+    string "I2C device name"
+    help
+      I2C bus used by the sensor. The board supplies it through
+      "configdefault CAMERA_I2C_DEVICE_NAME" in its Kconfig.board.
