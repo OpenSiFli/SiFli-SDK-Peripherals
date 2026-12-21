@@ -1,0 +1,8 @@
+config SENSOR_USING_OV2640
+    bool
+    select CAMERA_USING_SCCB
+
+# Preserve the package fallback without overriding earlier board defaults.
+choice CAMERA_MODULE
+    default CAMERA_MODULE_OV2640_DVP
+endchoice

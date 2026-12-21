@@ -1,0 +1,25 @@
+config SENSOR_USING_ARK7128
+    bool
+
+choice CAMERA_ARK7128_VIDEO_FORMAT
+    prompt "ARK7128 video input format"
+    depends on SENSOR_USING_ARK7128
+    default CAMERA_ARK7128_VIDEO_CVBS_NTSC
+    help
+      Select the decoder input standard. The framework maps this
+      selection to the SDK ARK7128_VIDEO_* compile-time configuration.
+      This takes precedence over the SDK video format menu.
+
+    config CAMERA_ARK7128_VIDEO_CVBS_NTSC
+        bool "CVBS NTSC (720x240)"
+
+    config CAMERA_ARK7128_VIDEO_CVBS_PAL
+        bool "CVBS PAL (720x288)"
+
+    config CAMERA_ARK7128_VIDEO_AHD_720P_25
+        bool "AHD 720P 25fps (1280x720)"
+
+    config CAMERA_ARK7128_VIDEO_AHD_720P_30
+        bool "AHD 720P 30fps (1280x720)"
+
+endchoice

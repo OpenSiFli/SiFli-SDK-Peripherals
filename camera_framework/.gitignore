@@ -1,0 +1,2 @@
+# The repository-wide *.mod* rule must not hide camera choice fragments.
+!Kconfig.module

@@ -1,0 +1,3 @@
+config SENSOR_USING_BF30A2
+    bool
+    select CAMERA_USING_SCCB
