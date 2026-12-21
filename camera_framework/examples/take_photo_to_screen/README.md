@@ -31,8 +31,8 @@ SF32LB57x 上的摄像头示例：连续预览刷到 LCD，按 KEY1 或控制台
 图像后处理全部在 menuconfig 里选择，工程本身不带传感器驱动。可选组合：
 
 - `GC032A`：`8-bit DVP（并行）` 或 `2-bit SPI（串行）`
-- `OV2640`：`8-bit DVP（并行）` 或 `SPI（ArduCam FIFO 模组）`；选后者还要挑 `SPI1`/`SPI2`
-- `BF30A2`：固定 RGB565 / 240×320（SPI），菜单里挑 `SPI1`/`SPI2`
+- `OV2640`：`8-bit DVP（并行）` 或 `SPI（ArduCam FIFO 模组）`
+- `BF30A2`：固定 RGB565 / 240×320（SPI）
 
 软件 ISP 与 JPEG 编解码由框架持有，可分别配置运行在 HCPU 或 ACPU 上。
 
@@ -45,9 +45,9 @@ scons -C camera_framework/examples/take_photo_to_screen/project \
 构建成功只说明固件能生成，采集、显示和写卡闭环仍需实板验收。
 
 > 型号和通信形式菜单由本组件的 `Kconfig` 提供，位置是
-> `Camera drivers -> Camera selection`。`BSP_USING_CAMERA1` 声明在 57x 板级
+> `Camera drivers -> Camera module`。`BSP_USING_CAMERA1` 声明在 57x 板级
 > `Kconfig.board`，用来让 `customer/peripherals/camera/sf-pkg.yaml` 决定是否拉取本组件；
-> 组件没被拉取时，板级的 `choice SENSOR_MODEL default ... endchoice` stub 和
+> 组件没被拉取时，板级的 `choice CAMERA_MODULE default ... endchoice` stub 和
 > `configdefault CAMERA_XCLK_*` 都不会生效，也不会因为符号未定义而报错（它们被
 > `PKG_USING_CAMERA_FRAMEWORK` 条件包住）。
 >
@@ -65,20 +65,12 @@ scons -C camera_framework/examples/take_photo_to_screen/project \
 scons --board=dpi-hdk_lb57eybbn6_n16_qspi --menuconfig
 ```
 
-菜单路径是顶层 `Camera drivers -> Camera selection / Camera hardware / Camera software
-ISP / Camera software JPEG`；型号和接口都是单选 choice。
+菜单路径是顶层 `Camera drivers -> Camera module / Camera hardware / Camera software
+ISP / Camera software JPEG`。
 
-- `Camera model` / `Camera interface` 对应 menuconfig 的
-  `Camera drivers -> Camera selection`：型号是 choice，只能选一个；接口也是 choice，
-  并且**按型号各有一个**，选中型号后只出现该型号支持的驱动方式：
-  - OV2640：`CAMERA_OV2640_INTERFACE_DVP` / `_SPI1` / `_SPI2`（ArduCam）
-  - GC032A：`CAMERA_GC032A_INTERFACE_DVP` / `_SERIAL2BIT`
-  - BF30A2：`CAMERA_BF30A2_INTERFACE_SPI1` / `_SPI2`
-
-  板级用 default-only 的 `choice SENSOR_MODEL default SENSOR_USING_OV2640 endchoice`
-  指定型号默认值，用 `choice CAMERA_<MODEL>_INTERFACE default ... endchoice` 指定接口
-  默认值；本板默认 OV2640 + 8-bit DVP。板级给的接口若该型号不支持，会自动退回该型号
-  的默认接口。
+- `Camera module` 一次选定型号和接口。板级通过 `choice CAMERA_MODULE` 指定默认模组，
+  例如 `default CAMERA_MODULE_OV2640_DVP`。ArduCam FIFO 和 BF30A2 的 SPI 总线名在
+  `Camera hardware -> SPI bus name` 中填写。
 - `Camera software ISP` / `Camera software JPEG`：是否使用软件 ISP / 编解码，以及
   各自运行在 HCPU 还是 ACPU（本机默认 JPEG 跑 ACPU）。
 - `BSP_USING_CAMERA1` 只表示 Camera 1 座子有相机（57x 板级开关），它决定是否拉取
@@ -132,7 +124,7 @@ GC032A 2-bit SPI（DCMI SPI 包模式；引脚由开发板 `bsp_pinmux.c` 的 `B
 
 OV2640（DVP，硬件 DCMI）默认引脚：VSYNC=PA37、HSYNC=PA38、PCLK=PA40、
 D0..D7=PA41/43/44/42/48/47/46/45、XCLK=PA39，SCCB 同上。OV2640 的 ArduCam FIFO 与
-BF30A2 走 SPI，SPI 实例在 `Data bus settings` 里选，引脚由板级复用。
+BF30A2 走 SPI，板级未提供总线名时，请填写 `CAMERA_SPI_BUS_NAME`；所选 SPI 需支持 RX DMA，通道由 SDK 管理。
 
 ## 统计日志
 
@@ -289,7 +281,7 @@ JPEG 解码。若以后要接 JPEG-only 传感器，需要单独增加解码缓�
 # CONFIG_BSP_USING_CAMERA1 is not set
 CONFIG_PKG_USING_CAMERA_FRAMEWORK=y
 # CONFIG_BSP_USING_GC032A is not set
-CONFIG_SENSOR_USING_ARK7128=y
+CONFIG_CAMERA_MODULE_ARK7128_BT656=y
 CONFIG_CAMERA_ARK7128_VIDEO_CVBS_NTSC=y
 # CONFIG_BSP_USING_DCMI is not set
 CONFIG_BSP_USING_BT656=y

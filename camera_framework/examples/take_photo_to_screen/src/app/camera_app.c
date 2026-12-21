@@ -33,7 +33,7 @@
  * Camera acquisition uses the shared camera framework only.
  *
  * The active sensor, its interface and its data bus are selected in menuconfig
- * (SENSOR_USING_*, CAMERA_*_INTERFACE_*, CAMERA_DVP_BACKEND_*), and the runtime
+ * (SENSOR_USING_*, CAMERA_USING_*, CAMERA_DVP_BACKEND_*), and the runtime
  * pixel format and geometry are read back from camera_get_capabilities(). No
  * project-local sensor driver is referenced any more.
  *
@@ -1716,7 +1716,7 @@ static int camera_app_stats_cmd(int argc, char **argv)
     camera_app_acpu_window_reset();
 
 #if defined(CAMERA_USING_BT656)
-    bus_adapter_t *adapter = bus_adapter_find(CAMERA_DATA_BUS_ADAPTER_NAME);
+    bus_adapter_t *adapter = bus_adapter_current();
     bus_adapter_dump_state(adapter);
 #endif
     rt_thread_mdelay(window_ms);

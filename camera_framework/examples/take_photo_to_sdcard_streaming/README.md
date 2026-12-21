@@ -1,5 +1,7 @@
 ﻿# take_photo_to_sdcard（流式采集）示例
 
+> 使用 SPI 采集时，若板级未提供 `CAMERA_SPI_BUS_NAME`，请填写已注册的 SPI 总线名。DMA 通道由 SDK 管理。
+
 [English](README_EN.md)
 
 ## 概述
