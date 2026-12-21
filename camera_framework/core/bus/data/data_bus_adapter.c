@@ -81,6 +81,17 @@ static int bus_adapter_check(bus_adapter_t *self)
     return BUS_OK;
 }
 
+int bus_adapter_read_span(bus_adapter_t *self, const uint8_t **data, uint32_t *length)
+{
+    if (bus_adapter_check(self) != BUS_OK || !data || !length)
+        return BUS_ERR_INVALID;
+    *data = NULL;
+    *length = 0;
+    if (!self->ops->read_span)
+        return BUS_ERR_NOT_SUPPORTED;
+    return self->ops->read_span(self, data, length);
+}
+
 /** @brief Wrapper for generic config op. */
 int bus_adapter_config(bus_adapter_t *self, const bus_adapter_config_t *config)
 {

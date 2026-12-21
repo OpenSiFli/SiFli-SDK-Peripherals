@@ -50,6 +50,7 @@ typedef enum {
     BUS_TYPE_DVP,
     BUS_TYPE_SPI,
     BUS_TYPE_DCMI,
+    BUS_TYPE_SPI_STREAM,
     BUS_TYPE_BT656,
     BUS_TYPE_MAX,
 } bus_type_t;
@@ -213,6 +214,8 @@ typedef struct bus_adapter_ops {
      * ownership rules match start_capture and start_stream. */
     int (*start_capture_frames)(bus_adapter_t *self, void *buffer,
                                 uint32_t size, uint32_t frame_count);
+    /* Optional byte-stream transport; frame-oriented backends leave this NULL. */
+    int (*read_span)(bus_adapter_t *self, const uint8_t **data, uint32_t *length);
 } bus_adapter_ops_t;
 
 struct bus_adapter {
@@ -239,6 +242,9 @@ bus_adapter_t *bus_adapter_find(const char *name);
  */
 
 /** @brief Wrapper for init op. */
+/* Single consumer. A timeout returns BUS_OK with length zero. Consume the
+ * borrowed span before the DMA ring wraps; never retain it across stop. */
+int bus_adapter_read_span(bus_adapter_t *self, const uint8_t **data, uint32_t *length);
 int bus_adapter_init(bus_adapter_t *self);
 
 /** @brief Apply generic adapter configuration before initialization. */
