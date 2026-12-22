@@ -1,0 +1,15 @@
+from building import *
+
+group = []
+bus_type = None
+dvp = GetDepend('CAMERA_USING_DVP')
+serial = GetDepend('CAMERA_USING_SERIAL')
+if dvp and serial:
+    raise Exception('Select only one DCMI interface: DVP or 2-bit serial')
+if dvp or serial:
+    if not GetDepend('CAMERA_DVP_BACKEND_DCMI' if dvp else 'CAMERA_SERIAL_SPI_2BIT'):
+        raise Exception('Missing DCMI mode for the selected camera interface')
+    bus_type = 'BUS_TYPE_DVP' if dvp else 'BUS_TYPE_SERIAL_2BIT'
+    group = DefineGroup('Camera_DCMI', Glob('*.c'), depend=['PKG_USING_CAMERA_FRAMEWORK'],
+                        CPPPATH=[GetCurrentDir()])
+Return('group', 'bus_type')

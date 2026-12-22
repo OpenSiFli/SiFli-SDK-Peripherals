@@ -1,0 +1,11 @@
+config CAMERA_USING_SPI_MODULE
+    bool
+    select BSP_USING_SPI
+
+config CAMERA_SPI_BUS_NAME
+    string "SPI bus name"
+    depends on CAMERA_USING_SPI_MODULE
+    help
+      RT-Thread SPI bus for SPI camera modules. The board
+      may supply the name via configdefault CAMERA_SPI_BUS_NAME.
+      No bus is assumed. The SDK SPI driver manages DMA channels.

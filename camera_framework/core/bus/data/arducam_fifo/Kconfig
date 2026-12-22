@@ -1,0 +1,4 @@
+config CAMERA_USING_ARDUCAM_FIFO
+    bool
+    select CAMERA_CONFIG_VALID
+    select CAMERA_USING_SPI_MODULE

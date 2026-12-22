@@ -26,25 +26,23 @@ rt_err_t sccb_init(const sccb_config_t *config)
 {
     rt_err_t ret;
 
-    if (config == RT_NULL || config->bus_name == RT_NULL)
+    if (config == RT_NULL)
     {
         LOG_E("SCCB: invalid configuration");
         return -RT_EINVAL;
     }
 
-    /* The pads belong to the board and are already muxed by bsp_pinmux.c. */
-    LOG_I("SCCB: using %s, pads muxed by the board", config->bus_name);
-
-    i2c_bus = rt_i2c_bus_device_find(config->bus_name);
+    i2c_bus = rt_i2c_bus_device_find(CAMERA_I2C_DEVICE_NAME);
     if (i2c_bus == RT_NULL)
     {
-        LOG_E("SCCB: I2C bus %s not found!", config->bus_name);
+        LOG_E("SCCB: camera I2C bus not found");
         return -RT_ERROR;
     }
     ret = rt_device_open((rt_device_t)i2c_bus, RT_DEVICE_OFLAG_RDWR);
     if (ret != RT_EOK)
     {
         LOG_E("Failed to open I2C bus: %d", ret);
+        i2c_bus = RT_NULL;
         return ret;
     }
     
@@ -56,7 +54,10 @@ rt_err_t sccb_init(const sccb_config_t *config)
         .max_hz = config->max_hz,
     };
 
-    return rt_i2c_configure(i2c_bus, &configuration);
+    ret = rt_i2c_configure(i2c_bus, &configuration);
+    if (ret != RT_EOK)
+        sccb_deinit();
+    return ret;
 }
 
 /**
@@ -171,17 +172,45 @@ int sccb_read_bytes(uint8_t dev_addr,
  */
 int sccb_write(uint8_t dev_addr, uint8_t reg_addr, uint8_t data)
 {
-    return sccb_write_bytes(dev_addr, &reg_addr, 1, &data, 1);
+    if (i2c_bus == RT_NULL)
+    {
+        LOG_E("SCCB: I2C bus is not initialized");
+        return -RT_ERROR;
+    }
+
+    if (rt_i2c_mem_write(i2c_bus, dev_addr, reg_addr, 8, &data, 1) != 1)
+    {
+        LOG_W("SCCB: write failed to device 0x%02X", dev_addr);
+        return -RT_ERROR;
+    }
+
+    return RT_EOK;
 }
 
 /** @brief Read one 8-bit register (0 on failure). */
 uint8_t sccb_read(uint8_t dev_addr, uint8_t reg_addr)
 {
     uint8_t data = 0;
-    if (sccb_read_bytes(dev_addr, &reg_addr, 1, &data, 1) != RT_EOK)
+
+    (void)sccb_read_checked(dev_addr, reg_addr, &data);
+    return data;
+}
+
+int sccb_read_checked(uint8_t dev_addr, uint8_t reg_addr, uint8_t *data)
+{
+    if (data == RT_NULL)
+        return -RT_EINVAL;
+    if (i2c_bus == RT_NULL)
     {
-        return 0;
+        LOG_E("SCCB: I2C bus is not initialized");
+        return -RT_ERROR;
     }
 
-    return data;
+    if (rt_i2c_mem_read(i2c_bus, dev_addr, reg_addr, 8, data, 1) != 1)
+    {
+        LOG_W("SCCB: read failed from device 0x%02X", dev_addr);
+        return -RT_ERROR;
+    }
+
+    return RT_EOK;
 }

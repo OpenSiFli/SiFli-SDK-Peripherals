@@ -1,0 +1,17 @@
+config CAMERA_USING_DVP
+    bool
+    select CAMERA_CONFIG_VALID
+    select CAMERA_DVP_BACKEND_DCMI
+
+config CAMERA_USING_SERIAL
+    bool
+    select CAMERA_CONFIG_VALID
+    select CAMERA_SERIAL_SPI_2BIT
+
+config CAMERA_DVP_BACKEND_DCMI
+    bool
+    select BSP_USING_DCMI
+
+config CAMERA_SERIAL_SPI_2BIT
+    bool
+    select BSP_USING_DCMI

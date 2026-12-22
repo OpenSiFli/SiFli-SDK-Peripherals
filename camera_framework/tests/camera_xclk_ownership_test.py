@@ -28,7 +28,7 @@ def check_sensor(path, open_signature, close_signature, next_signature):
 def test_sccb_leaves_pads_to_the_board():
     """The board muxes the camera I2C pads: the SCCB layer must not mux pins
     and must not carry pin options of its own."""
-    source = (ROOT / "core/bus/control/sccb.c").read_text(encoding="utf-8")
+    source = (ROOT / "core/bus/control/sccb/sccb.c").read_text(encoding="utf-8")
     if "HAL_PIN_Set" in source:
         raise AssertionError("SCCB must not mux pins; the board owns them")
 

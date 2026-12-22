@@ -1,0 +1,19 @@
+from building import *
+import os
+
+bus_type = 'BUS_TYPE_BT656'
+group = []
+if GetDepend('CAMERA_USING_BT656'):
+    sdk_root = os.environ.get('SIFLI_SDK')
+    if not sdk_root:
+        raise Exception('SIFLI_SDK must be set to use the SDK BT.656 driver')
+    sdk_dir = os.path.join(sdk_root, 'customer', 'peripherals', 'camera', 'bt656')
+    if not os.path.isfile(os.path.join(sdk_dir, 'bt656.h')):
+        raise Exception('SDK BT.656 API not found under ' + sdk_dir)
+    if not GetDepend('BSP_USING_BT656'):
+        raise Exception('Camera BT.656 requires SDK BSP_USING_BT656')
+    if GetDepend('BSP_USING_DCMI'):
+        raise Exception('SDK BT.656 and SDK DCMI cannot both own the DCMI interrupt')
+    group = DefineGroup('Camera_BT656', Glob('*.c'), depend=['CAMERA_USING_BT656'],
+                        CPPPATH=[GetCurrentDir(), sdk_dir])
+Return('group', 'bus_type')

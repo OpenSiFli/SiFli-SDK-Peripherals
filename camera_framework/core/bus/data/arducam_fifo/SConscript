@@ -1,0 +1,6 @@
+from building import *
+
+bus_type = 'BUS_TYPE_ARDUCAM_FIFO'
+group = DefineGroup('Camera_ARDUCAM_FIFO', Glob('*.c'),
+                    depend=['CAMERA_USING_ARDUCAM_FIFO'], CPPPATH=[GetCurrentDir()])
+Return('group', 'bus_type')

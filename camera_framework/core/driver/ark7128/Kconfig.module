@@ -1,0 +1,5 @@
+config CAMERA_MODULE_ARK7128_BT656
+    bool "ARK7128 (8-bit BT.656 embedded sync)"
+    depends on SOC_SF32LB57X
+    select SENSOR_USING_ARK7128
+    select CAMERA_USING_BT656

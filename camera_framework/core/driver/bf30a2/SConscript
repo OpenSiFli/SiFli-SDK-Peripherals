@@ -1,0 +1,5 @@
+from building import *
+
+group = DefineGroup('Camera_BF30A2', Glob('*.c'),
+                    depend=['SENSOR_USING_BF30A2'], CPPPATH=[GetCurrentDir()])
+Return('group')

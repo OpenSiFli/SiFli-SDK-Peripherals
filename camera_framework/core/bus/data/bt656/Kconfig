@@ -1,0 +1,4 @@
+config CAMERA_USING_BT656
+    bool
+    select CAMERA_CONFIG_VALID
+    select BSP_USING_BT656

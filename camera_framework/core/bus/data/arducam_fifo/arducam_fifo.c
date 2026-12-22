@@ -11,6 +11,7 @@
 
 #include <bf0_hal.h>
 #include <drv_spi.h>
+#include "spi_device.h"
 #include <rtdevice.h>
 #include <rtthread.h>
 #include <string.h>
@@ -23,17 +24,6 @@
 #define ARDUCAM_FIFO_WORKER_PRIORITY (RT_THREAD_PRIORITY_HIGH + 2)
 #define ARDUCAM_FIFO_WORKER_TICK 10U
 
-/* The SPI pads belong to the board: bsp_pinmux.c muxes SCLK/DIO/DI/CS. Which
- * SPI instance the module sits on is picked in the Data bus menu
- * (CAMERA_ARDUCAM_SPI_BUS1/2 -> CAMERA_ARDUCAM_SPI_BUS_NAME); the device label,
- * clock rate, FIFO scratch size, worker stack and frame wait are backend
- * constants. */
-#if !defined(CAMERA_ARDUCAM_SPI_BUS_NAME)
-#error "the ArduCam FIFO SPI bus choice is missing (CAMERA_ARDUCAM_SPI_BUS_NAME)"
-#endif
-
-#define ARDUCAM_FIFO_SPI_BUS_NAME CAMERA_ARDUCAM_SPI_BUS_NAME
-#define ARDUCAM_FIFO_SPI_DEVICE_NAME "arducam"
 #define ARDUCAM_FIFO_SPI_MAX_HZ 8000000U
 #define ARDUCAM_FIFO_SCRATCH_SIZE 8192U
 #define ARDUCAM_FIFO_WORKER_STACK_SIZE 2048U
@@ -76,7 +66,7 @@ static int arducam_fifo_cancelled(void *context);
 static bus_adapter_t s_arducam_fifo_adapter =
 {
     .name = ARDUCAM_FIFO_BUS_ADAPTER_NAME,
-    .type = BUS_TYPE_SPI,
+    .type = BUS_TYPE_ARDUCAM_FIFO,
     .ops = &s_arducam_fifo_ops,
     .priv = &s_arducam_fifo_handle,
 };
@@ -353,13 +343,7 @@ static int arducam_fifo_init_spi(arducam_fifo_handle_t *handle)
         .frameMode = RT_SPI_MOTO,
     };
 
-    if (rt_device_find(ARDUCAM_FIFO_SPI_DEVICE_NAME) == RT_NULL &&
-        rt_hw_spi_device_attach(ARDUCAM_FIFO_SPI_BUS_NAME,
-                                ARDUCAM_FIFO_SPI_DEVICE_NAME) != RT_EOK)
-        return BUS_ERR_HW;
-    handle->spi = (struct rt_spi_device *)rt_device_find(
-        ARDUCAM_FIFO_SPI_DEVICE_NAME);
-    if (handle->spi == RT_NULL ||
+    if (camera_spi_attach(&handle->spi) != RT_EOK ||
         rt_device_open((rt_device_t)handle->spi,
                        RT_DEVICE_FLAG_RDWR | RT_DEVICE_FLAG_DMA_RX |
                        RT_DEVICE_FLAG_DMA_TX) != RT_EOK ||
@@ -431,7 +415,7 @@ static int arducam_fifo_init(bus_adapter_t *self)
         goto error;
     }
     handle->initialized = RT_TRUE;
-    LOG_I("initialized: %s at %u Hz", ARDUCAM_FIFO_SPI_BUS_NAME,
+    LOG_I("initialized: %s at %u Hz", CAMERA_SPI_BUS_NAME,
           (unsigned int)ARDUCAM_FIFO_SPI_MAX_HZ);
     return BUS_OK;
 
@@ -581,7 +565,7 @@ static void arducam_fifo_dump_state(bus_adapter_t *self)
         return;
     handle = self->priv;
     LOG_I("bus=%s running=%u mode=%u active=%u raw=%u",
-          ARDUCAM_FIFO_SPI_BUS_NAME, handle->running, handle->mode,
+          CAMERA_SPI_BUS_NAME, handle->running, handle->mode,
           handle->capture_active, (unsigned int)handle->expected_raw_size);
 }
 

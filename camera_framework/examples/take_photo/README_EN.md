@@ -1,5 +1,7 @@
 # take_photo Example
 
+> For SPI capture, set `CAMERA_SPI_BUS_NAME` to a registered bus if the board does not supply it. The SDK manages DMA channels.
+
 [中文](README.md)
 
 ## Overview

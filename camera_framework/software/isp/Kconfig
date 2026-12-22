@@ -1,11 +1,14 @@
+config CAMERA_PREFER_SOFTWARE_ISP
+    bool
+
 menu "Camera software ISP"
 
 choice
     prompt "ISP pipeline"
     default CAMERA_ISP_SOFTWARE if CAMERA_SW_ISP_EXAMPLE_HCPU
     default CAMERA_ISP_SOFTWARE if CAMERA_SW_ACPU_EXAMPLE
-    default CAMERA_ISP_SOFTWARE if SENSOR_USING_GC032A
-    default CAMERA_ISP_HARDWARE if CAMERA_USING_ARDUCAM_FIFO
+    default CAMERA_ISP_SOFTWARE if CAMERA_PREFER_SOFTWARE_ISP
+    default CAMERA_ISP_HARDWARE
 
 config CAMERA_ISP_HARDWARE
     bool "Sensor hardware ISP only"

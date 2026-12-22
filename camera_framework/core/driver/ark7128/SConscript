@@ -1,0 +1,13 @@
+from building import *
+import os
+
+if GetDepend('SENSOR_USING_ARK7128'):
+    if not GetDepend('BSP_USING_ARK7128'):
+        raise Exception('ARK7128 requires the SDK BSP_USING_ARK7128 driver')
+    # The SDK's anonymous video-format choice cannot be set with select.
+    header = os.path.join(GetCurrentDir(), 'bt656_sdk_config.h')
+    GetCurrentEnv().AppendUnique(CCFLAGS=['-include', header])
+
+group = DefineGroup('Camera_ARK7128', Glob('*.c'),
+                    depend=['SENSOR_USING_ARK7128'], CPPPATH=[GetCurrentDir()])
+Return('group')

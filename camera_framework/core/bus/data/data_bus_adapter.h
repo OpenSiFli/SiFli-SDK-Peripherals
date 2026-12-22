@@ -18,7 +18,7 @@
  * concrete transport backends such as DVP, CSI, or SPI.
  *
  * Main design points:
- * - A concrete backend registers one `bus_adapter_t` instance by name.
+ * - A concrete backend registers the single configured `bus_adapter_t` instance.
  * - Backend private state is carried through `bus_adapter_t::priv`.
  * - All operations are grouped in `bus_adapter_ops_t` and uniformly receive
  *   `bus_adapter_t *self` as the first argument.
@@ -48,8 +48,11 @@ extern "C" {
 typedef enum {
     BUS_TYPE_INVALID = 0,
     BUS_TYPE_DVP,
-    BUS_TYPE_SPI,
-    BUS_TYPE_DCMI,
+    BUS_TYPE_SERIAL_2BIT,
+    BUS_TYPE_ARDUCAM_FIFO,
+    BUS_TYPE_SPI_STREAM,
+    BUS_TYPE_BT656,
+    BUS_TYPE_GENERIC, /* New backends without a public type-specific contract. */
     BUS_TYPE_MAX,
 } bus_type_t;
 
@@ -203,6 +206,8 @@ typedef struct bus_adapter_ops {
      * destination. This short query may run with interrupts masked. It neither
      * pins the buffer nor performs cache maintenance. */
     int (*stream_frame_valid)(bus_adapter_t *self, const bus_stream_frame_t *frame);
+    /* Return a borrowed native frame after the application has finished using it. */
+    int (*release_stream_frame)(bus_adapter_t *self, const bus_stream_frame_t *frame);
     /* Optional bounded continuous JPEG capture. Receive frame_count frames in
      * one hardware run, discard earlier frames and notify once with the last
      * complete JPEG at buffer[0]. size is the total capture storage capacity;
@@ -210,20 +215,32 @@ typedef struct bus_adapter_ops {
      * ownership rules match start_capture and start_stream. */
     int (*start_capture_frames)(bus_adapter_t *self, void *buffer,
                                 uint32_t size, uint32_t frame_count);
+    /* Optional byte-stream transport; frame-oriented backends leave this NULL. */
+    int (*read_span)(bus_adapter_t *self, const uint8_t **data, uint32_t *length);
 } bus_adapter_ops_t;
+
+/* Stream semantics are independent of the transport identifier. */
+#define BUS_CAP_BORROWED_FRAMES (1U << 0) /* backend supplies and reclaims native buffers */
+#define BUS_CAP_JPEG_CHUNKS     (1U << 1) /* each JPEG notification is a partial frame */
 
 struct bus_adapter {
     const char *name;
     bus_type_t type;
     const bus_adapter_ops_t *ops;
     void *priv;
+    uint32_t capabilities;
 };
 
-/** @brief Register adapter in global registry (idempotent by name). */
+static inline int bus_adapter_has_capability(const bus_adapter_t *adapter, uint32_t capability)
+{
+    return adapter != NULL && (adapter->capabilities & capability) != 0U;
+}
+
+/** @brief Register adapter in global registry (idempotent for the same object). */
 int bus_adapter_register(bus_adapter_t *adapter);
 
-/** @brief Find adapter by name. */
-bus_adapter_t *bus_adapter_find(const char *name);
+/** @brief Get the registered adapter for the configured logical interface. */
+bus_adapter_t *bus_adapter_current(void);
 
 /*
  * Thin wrappers that validate self/ops and dispatch to ops table.
@@ -236,6 +253,9 @@ bus_adapter_t *bus_adapter_find(const char *name);
  */
 
 /** @brief Wrapper for init op. */
+/* Single consumer. A timeout returns BUS_OK with length zero. Consume the
+ * borrowed span before the DMA ring wraps; never retain it across stop. */
+int bus_adapter_read_span(bus_adapter_t *self, const uint8_t **data, uint32_t *length);
 int bus_adapter_init(bus_adapter_t *self);
 
 /** @brief Apply generic adapter configuration before initialization. */
@@ -280,6 +300,7 @@ int bus_adapter_start_stream(bus_adapter_t *self, const bus_stream_config_t *con
 
 /** @brief Return 1 for a currently readable generation; unsupported returns 0. */
 int bus_adapter_stream_frame_valid(bus_adapter_t *self, const bus_stream_frame_t *frame);
+int bus_adapter_release_stream_frame(bus_adapter_t *self, const bus_stream_frame_t *frame);
 
 /** @brief Call optional adapter dump_state hook. */
 void bus_adapter_dump_state(bus_adapter_t *self);

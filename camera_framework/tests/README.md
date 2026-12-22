@@ -17,16 +17,24 @@ PYTHONPATH=<SDK>/tools/build python camera_xclk_ownership_test.py
 PYTHONPATH=<SDK>/tools/build python camera_examples_capability_test.py
 PYTHONPATH=<SDK>/tools/build python bf30a2_driver_review_test.py
 PYTHONPATH=<SDK>/tools/build python gc032a_settings_test.py
-PYTHONPATH=<SDK>/tools/build python camera_kconfig_test.py   # needs an SDK tree, see below
+python bt656_epic_contract_test.py
+python camera_blit_host_test.py  # requires host gcc
+python camera_preview_host_test.py  # requires host gcc
+PYTHONPATH=<SDK>/tools/build python camera_kconfig_test.py
+PYTHONPATH=<SDK>/tools/kconfig python camera_module_discovery_test.py  # needs SCons
 PYTHONPATH=<SDK>/tools/kconfig python kconfig_configdefault_test.py
 ```
 
 | Script | What it locks down |
 | --- | --- |
+| `bt656_epic_contract_test.py` | native LE format propagation, callback serialization, DMA lifetime, stable-frame error handling and hardware display copies |
+| `camera_blit_host_test.py` | compiles the example-owned EPIC wrapper against host SDK stubs, exercises UYVY/LE/BE inputs, AHD scaling descriptors, strided output, stale tokens, submit failure, completion timeout and unsupported SDK configurations |
+| `camera_preview_host_test.py` | exercises the real bus dispatch and display functions with host stubs, covering SDK-owned BT.656 frames, external-buffer validation, width-only/height-only overflow, full-screen scaling, native-size centering and failure buffer release |
 | `camera_xclk_ownership_test.py` | SCCB muxes no pin; `camera_xclk.c` only drives the board-named PWM (no pad scan, no hard-coded device name, missing name is a compile error); XCLK starts before SCCB and is stopped on every open failure |
 | `camera_examples_capability_test.py` | each example advertises a configuration its Kconfig/`proj.conf` can actually produce |
 | `bf30a2_driver_review_test.py`, `gc032a_settings_test.py` | driver register-table / settings sanity |
-| `camera_kconfig_test.py` | menu structure per sensor/interface, derived symbols, board-symbol direction. It loads the framework Kconfig through a small SoC stub; without that stub it prints `SKIP` and exits 0, so the Kconfig menu is best re-verified by a real `scons --board=...` build |
+| `camera_kconfig_test.py` | menu structure per sensor/interface, derived symbols and board-symbol direction across the discovered fragments |
+| `camera_module_discovery_test.py` | stages a temporary SF-PKG tree, adds mock modules, and runs real SCons scripts with a stub SDK group API; checks source selection, disabled builds, removal, and conflicting settings. Run with the SDK Python environment (SCons installed). |
 | `kconfig_configdefault_test.py` | board model/interface default stubs and component-owned choices stay compatible with the patched SDK kconfiglib: the board writes default-only `choice` stubs, the component owns the full model/interface choices, menuconfig choices win over board defaults, and a component-less pass treats the empty stubs as inert (no warnings) |
 | `camera_sdcard_example_test.py` | the SD-card example keeps a single synchronous `take_photo` command (currently expects an RGB565 sensor in its `proj.conf`) |
 

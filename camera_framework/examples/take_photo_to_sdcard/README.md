@@ -1,5 +1,7 @@
 # take_photo_to_sdcard 示例
 
+> 使用 SPI 采集时，若板级未提供 `CAMERA_SPI_BUS_NAME`，请填写已注册的 SPI 总线名。DMA 通道由 SDK 管理。
+
 [English](README_EN.md)
 
 ## 概述
@@ -17,10 +19,9 @@ msh> take_photo_async <framesize> <quality>
 
 ## 选择摄像头
 
-在 menuconfig 的 `Camera drivers -> Camera selection -> Camera model`
-中选择摄像头；选择 GC032A 后还可以选择 `8-bit DVP` 或 `2-bit SPI`，构建系统只会编译
-选中的 sensor 和 data backend。是否有 DCMI 由板级决定，没有 DCMI 的板子不要打开
-`BSP_USING_CAMERA1`。BF30A2 使用固定的 RGB565/240×320 模式。
+在 menuconfig 的 `Camera drivers -> Camera module` 中选择模组。本例默认 OV2640
+ArduCam FIFO。GC032A 的 8-bit DVP 和 2-bit Serial 是两个独立选项，均需要 DCMI。
+BF30A2 使用固定的 RGB565/240×320 模式。
 
 - `take_photo` 会查询当前摄像头能力：支持 JPEG 时保存 `.jpg`，否则使用
   RGB565 并保存 `.ppm`。

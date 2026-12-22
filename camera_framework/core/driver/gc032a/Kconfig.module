@@ -1,0 +1,11 @@
+config CAMERA_MODULE_GC032A_DVP
+    bool "GC032A (8-bit DVP)"
+    select SENSOR_USING_GC032A
+    select CAMERA_USING_DVP
+    select CAMERA_XCLK_REQUIRED
+
+config CAMERA_MODULE_GC032A_SERIAL2BIT
+    bool "GC032A (2-bit Serial, DCMI packet mode)"
+    select SENSOR_USING_GC032A
+    select CAMERA_USING_SERIAL
+    select CAMERA_XCLK_REQUIRED

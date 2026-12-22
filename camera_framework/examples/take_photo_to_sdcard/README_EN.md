@@ -1,5 +1,7 @@
 # take_photo_to_sdcard Example
 
+> For SPI capture, set `CAMERA_SPI_BUS_NAME` to a registered bus if the board does not supply it. The SDK manages DMA channels.
+
 [中文](README.md)
 
 ## Overview
@@ -17,11 +19,9 @@ msh> take_photo_async <framesize> <quality>
 
 ## Select a Sensor
 
-Select a sensor under
-`Camera drivers -> Camera selection -> Camera model` in menuconfig.
-After selecting GC032A, choose either `8-bit DVP` or `2-bit SPI`. Only the selected
-sensor and data backend are compiled. Whether DCMI exists is a board property: do
-not enable `BSP_USING_CAMERA1` on a board without DCMI.
+Select the wired module under `Camera drivers -> Camera module`. This example uses
+OV2640 ArduCam FIFO by default. GC032A DVP and GC032A 2-bit Serial are separate
+entries and both require DCMI.
 BF30A2 uses a fixed RGB565/240x320 mode.
 
 - `take_photo` queries the selected sensor capabilities. It saves `.jpg` when

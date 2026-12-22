@@ -1,0 +1,5 @@
+from building import *
+
+group = DefineGroup('Camera_OV2640', Glob('*.c'),
+                    depend=['SENSOR_USING_OV2640'], CPPPATH=[GetCurrentDir()])
+Return('group')

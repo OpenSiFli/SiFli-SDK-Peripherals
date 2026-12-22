@@ -1,0 +1,6 @@
+from building import *
+
+bus_type = 'BUS_TYPE_SPI_STREAM'
+group = DefineGroup('Camera_SPI_STREAM', Glob('*.c'),
+                    depend=['CAMERA_USING_SPI_STREAM'], CPPPATH=[GetCurrentDir()])
+Return('group', 'bus_type')

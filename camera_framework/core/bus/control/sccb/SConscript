@@ -1,0 +1,5 @@
+from building import *
+
+group = DefineGroup('Camera_SCCB', Glob('*.c'),
+                    depend=['CAMERA_USING_SCCB'], CPPPATH=[GetCurrentDir()])
+Return('group')

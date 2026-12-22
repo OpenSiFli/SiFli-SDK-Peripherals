@@ -5,8 +5,9 @@ import pathlib
 ROOT = pathlib.Path(__file__).resolve().parents[1]
 DRIVER = ROOT / "core" / "driver" / "bf30a2" / "bf30a2.c"
 HEADER = ROOT / "core" / "driver" / "bf30a2" / "bf30a2.h"
-KCONFIG = ROOT / "Kconfig"
-SCONSCRIPT = ROOT / "SConscript"
+KCONFIG = DRIVER.parent / "Kconfig"
+SCONSCRIPT = DRIVER.parent / "SConscript"
+DATA = ROOT / "core/bus/data"
 HANDLE = ROOT / "core" / "handle" / "camera_handle.h"
 
 
@@ -39,35 +40,43 @@ def test_bf30a2_build_wiring_is_sensor_scoped():
     # The driver has no menu options left: everything it needs is either a board
     # symbol or a constant in its own source.
     assert "SENSOR_USING_BF30A2" in sconscript
-    assert "core/driver/bf30a2" in sconscript
+    assert "select CAMERA_USING_SPI_STREAM" in read(DRIVER.parent / "Kconfig.module")
 
 
 def test_bf30a2_controls_are_board_owned():
     kconfig = read(KCONFIG)
     source = read(DRIVER)
-    # Every pad belongs to the board now, including the sensor reset line: the
-    # driver only consumes the pin index the board names.
-    assert "CAMERA_BF30A2_RESET_PIN" in source
+    # The module has no reset GPIO.
+    assert "BF30A2_RESET_PIN" not in source
+    assert "rt_device_pin_mode" not in source
     assert "CAMERA_SCCB_SCL_PIN" not in kconfig
     assert "CAMERA_SCCB_SCL_PIN" not in source
     assert "HAL_PIN_Set" not in source
     assert "PAD_PA" not in source
     # The control bus comes from the board's own CAMERA_I2C_DEVICE_NAME.
-    assert "SCCB_I2C_BUS_NAME" in source
+    assert "sccb_init(" in source and "sccb_read_checked(" in source
+    assert "rt_i2c_" not in source
     assert "camera_xclk_start(g_hw_config.xclk_frequency_hz)" in source
+    start = source.index("ret = xclk_start();")
+    pulse = source.index("BSP_CAMERA_PowerDown();", start)
+    power_up = source.index("BSP_CAMERA_PowerUp();", pulse)
+    assert power_up < source.index("sccb_init(")
+    shutdown = source.index("BSP_CAMERA_PowerDown();", source.index("sccb_deinit();"))
+    assert shutdown < source.index("xclk_stop();", start)
 
 
 def test_bf30a2_names_its_bus_instead_of_muxing_it():
-    """The SPI pads (including the CS pull the sensor needs) are the board's:
-    the menu picks the SPI instance, the driver owns the device label."""
-    kconfig = read(KCONFIG)
+    """The board owns the pads; the adapter consumes a bus name, not an index."""
+    kconfig = read(DATA / "Kconfig") + read(DATA / "spi_stream/Kconfig")
     source = read(DRIVER)
-    # Selectable bus instance, but never a pad.
-    assert "config CAMERA_BF30A2_SPI_BUS1" in kconfig
-    assert "config CAMERA_BF30A2_SPI_BUS2" in kconfig
-    assert "config CAMERA_BF30A2_SPI_BUS_NAME" in kconfig
-    assert "CAMERA_BF30A2_SPI_BUS_NAME" in source
-    assert "BF30A2_SPI_DEVICE_NAME" in source
+    assert "CAMERA_SPI_INSTANCE" not in kconfig
+    assert "select BSP_USING_SPI1" not in kconfig
+    assert "select BSP_USING_SPI2" not in kconfig
+    assert "config CAMERA_SPI_BUS_NAME" in kconfig
+    assert "CAMERA_SPI_BUS_NAME" not in source
+    assert "bus_adapter_current()" in source and "bus_adapter_read_span(" in source
+    assert "rt_spi_" not in source and "CNDTR" not in source
+    assert "CAMERA_USING_SPI_STREAM" in read(DATA / "spi_stream/SConscript")
     assert "SPI2_CS" not in source
 
 

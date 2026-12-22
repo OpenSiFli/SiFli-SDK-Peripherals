@@ -115,18 +115,13 @@ static const gc032a_hw_config_t s_hw_config =
 {
     .sccb =
     {
-        .bus_name = SCCB_I2C_BUS_NAME,
         .timeout_ms = GC032A_SCCB_TIMEOUT_MS,
         .max_hz = GC032A_SCCB_MAX_HZ,
     },
     .runtime =
     {
-        .adapter_name = CAMERA_DATA_BUS_ADAPTER_NAME,
 #if defined(CAMERA_SERIAL_SPI_2BIT)
-        .adapter_type = BUS_TYPE_SPI,
         .serial = &s_serial_2bit,
-#else
-        .adapter_type = BUS_TYPE_DVP,
 #endif
         .frame_timeout_ms = GC032A_FRAME_TIMEOUT_MS,
         .default_config = &s_default_config,
@@ -214,12 +209,15 @@ static int gc032a_check_id(void)
     int ret;
 
     ret = gc032a_read_reg(GC032A_REG_CHIP_ID_HIGH, &id_high);
-    if (ret == RT_EOK)
-    {
-        ret = gc032a_read_reg(GC032A_REG_CHIP_ID_LOW, &id_low);
-    }
     if (ret != RT_EOK)
     {
+        LOG_E("Chip ID read failed at 0x%02x", GC032A_REG_CHIP_ID_HIGH);
+        return ret;
+    }
+    ret = gc032a_read_reg(GC032A_REG_CHIP_ID_LOW, &id_low);
+    if (ret != RT_EOK)
+    {
+        LOG_E("Chip ID read failed at 0x%02x", GC032A_REG_CHIP_ID_LOW);
         return ret;
     }
 
@@ -389,19 +387,23 @@ static int gc032a_open(void)
         return ret;
     }
 
-    ret = gc032a_sensor_init();
+    /* The DCMI backend releases the board's camera PDN during open.
+     * Keep XCLK running and let the sensor settle before the first ID read. */
+    ret = camera_sensor_runtime_open(&s_device.runtime, &s_hw_config.runtime);
     if (ret != RT_EOK)
     {
-        LOG_E("GC032A init failed: %d", ret);
+        LOG_E("Camera runtime init failed: %d", ret);
         sccb_deinit();
         camera_xclk_stop();
         return ret;
     }
 
-    ret = camera_sensor_runtime_open(&s_device.runtime, &s_hw_config.runtime);
+    rt_thread_mdelay(20U);
+    ret = gc032a_sensor_init();
     if (ret != RT_EOK)
     {
-        LOG_E("Camera runtime init failed: %d", ret);
+        LOG_E("GC032A init failed: %d", ret);
+        camera_sensor_runtime_close(&s_device.runtime);
         sccb_deinit();
         camera_xclk_stop();
     }

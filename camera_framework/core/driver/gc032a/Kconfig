@@ -1,0 +1,4 @@
+config SENSOR_USING_GC032A
+    bool
+    select CAMERA_USING_SCCB
+    select CAMERA_PREFER_SOFTWARE_ISP

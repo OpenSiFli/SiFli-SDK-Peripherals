@@ -1,93 +1,56 @@
 from building import *
 import os
 
-# SF-PKG entry point: this SConscript ships inside the camera_framework package
-# (sf-pkgs/full_deploy/host/camera_framework/<version>/SConscript) and is
-# executed by the SDK build through AddExternalComponents(), with a variant_dir
-# under <project>/build_*/sf-pkgs/camera_framework. SCons chdirs into this
-# recipe directory before evaluating it, so the relative paths below resolve to
-# the package's own core/ and software/ trees exactly as they do in-repo.
-
-# keep current working dir
 cwd = GetCurrentDir()
-
-# The component Kconfig may be sourced by a project that keeps the package
-# disabled (for example a camera-less build); in that case there is nothing to
-# compile and no model/interface to validate.
+group = []
 if not GetDepend('PKG_USING_CAMERA_FRAMEWORK'):
-    group = []
     Return('group')
 
-# Collect common framework sources, one data backend and one sensor.
-src = (Glob('./core/*.c') +
-       Glob('./core/bus/control/*.c') +
-       ['./core/bus/data/data_bus_adapter.c',
-        './core/bus/data/camera_xclk.c',
-        './core/bus/data/camera_xclk_calc.c'] +
-       Glob('./core/driver/*.c') +
-       Glob('./core/handle/*.c'))
-include = ['./core', './core/bus/control', './core/driver', './core/bus/data', './core/handle']
 
-if GetDepend('CAMERA_USING_DVP'):
-    src += ['./core/bus/data/dcmi.c']
-elif GetDepend('CAMERA_USING_SERIAL'):
-    # 2-bit serial capture only exists as the DCMI SPI packet mode; the GPIO
-    # sampling backend and its decoder/packer were removed.
-    src += ['./core/bus/data/dcmi.c']
-elif GetDepend('CAMERA_USING_ARDUCAM_FIFO'):
-    src += ['./core/bus/data/arducam_fifo.c',
-            './core/bus/data/arducam_fifo_controller.c']
+def modules(directory):
+    # Discover in the source tree, not the (initially empty) variant tree.
+    for name in sorted(os.listdir(os.path.join(cwd, directory))):
+        path = os.path.join(directory, name)
+        script = os.path.join(cwd, path, 'SConscript')
+        if os.path.isfile(script):
+            yield name, SConscript(script, variant_dir=path, duplicate=0)
 
-if GetDepend('SENSOR_USING_OV2640'):
-    src += Glob('./core/driver/ov2640/*.c')
-    include += ['./core/driver/ov2640']
-elif GetDepend('SENSOR_USING_GC032A'):
-    src += Glob('./core/driver/gc032a/*.c')
-    include += ['./core/driver/gc032a']
-elif GetDepend('SENSOR_USING_BF30A2'):
-    src += Glob('./core/driver/bf30a2/*.c')
-    include += ['./core/driver/bf30a2']
 
-model_options = [
-    name for name in (
-        'SENSOR_USING_OV2640', 'SENSOR_USING_GC032A', 'SENSOR_USING_BF30A2')
-    if GetDepend(name)
-]
-if len(model_options) != 1:
-    raise Exception(
-        "Select exactly one camera sensor (SENSOR_USING_OV2640 / "
-        "SENSOR_USING_GC032A / SENSOR_USING_BF30A2); selected: " +
-        (", ".join(model_options) if model_options else "none")
-    )
+def require_one(kind, names):
+    if len(names) != 1:
+        raise Exception('Select exactly one camera {} (selected: {})'.format(
+            kind, ', '.join(names) or 'none'))
 
-interface_options = [
-    name for name in (
-        'CAMERA_OV2640_INTERFACE_DVP',
-        'CAMERA_OV2640_INTERFACE_SPI1', 'CAMERA_OV2640_INTERFACE_SPI2',
-        'CAMERA_GC032A_INTERFACE_DVP', 'CAMERA_GC032A_INTERFACE_SERIAL2BIT',
-        'CAMERA_BF30A2_INTERFACE_SPI1', 'CAMERA_BF30A2_INTERFACE_SPI2')
-    if GetDepend(name)
-]
-if len(interface_options) != 1:
-    raise Exception(
-        "Select exactly one camera interface for " + model_options[0] +
-        "; selected: " +
-        (", ".join(interface_options) if interface_options else "none")
-    )
 
+sensors = []
+for name, sources in modules('core/driver'):
+    if sources:
+        sensors.append(name)
+        group.extend(sources)
+require_one('sensor', sensors)
+
+for name, sources in modules('core/bus/control'):
+    group.extend(sources)
+
+# Each active backend reports the logical interface it expects to register.
+interfaces = []
+for name, (sources, bus_type) in modules('core/bus/data'):
+    if sources:
+        if not bus_type:
+            raise Exception('Missing camera interface type for ' + name)
+        interfaces.append(bus_type)
+        group.extend(sources)
+require_one('data interface', interfaces)
 if not GetDepend('CAMERA_CONFIG_VALID'):
-    raise Exception(
-        "Unsupported camera model/interface combination: " +
-        ", ".join(model_options) + " + " + ", ".join(interface_options) +
-        " selects no backend. Check the model+interface mapping in "
-        "camera_framework/Kconfig."
-    )
+    raise Exception('Unsupported camera configuration: ' + sensors[0] + ' + ' + interfaces[0])
 
-# PKG_USING_CAMERA_FRAMEWORK is the package enable symbol. The component
-# Kconfig maps SENSOR_USING_* / CAMERA_INTERFACE_* options to the
-# backend and SPI selectors used above.
-group = DefineGroup('Drivers', src, depend = ['PKG_USING_CAMERA_FRAMEWORK'], CPPPATH = include, LIBPATH = include)
+common = ['core', 'core/handle', 'core/driver', 'core/bus/control', 'core/bus/data']
+src = []
+for directory in common:
+    src.extend(Glob(directory + '/*.c'))
+group.extend(DefineGroup('Camera_Framework', src, depend=['PKG_USING_CAMERA_FRAMEWORK'],
+                         CPPPATH=[os.path.join(cwd, path) for path in common],
+                         LOCAL_CPPDEFINES=['CAMERA_BUS_TYPE=' + interfaces[0]]))
 group.extend(SConscript(os.path.join(cwd, 'software/SConscript'),
                         variant_dir='software', duplicate=0))
-
 Return('group')
